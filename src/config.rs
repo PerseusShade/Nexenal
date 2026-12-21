@@ -70,6 +70,10 @@ pub struct ReplaceRule {
     pub replace: String,
     #[serde(default = "default_true")]
     pub literal: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 impl ReplaceRule {
@@ -78,6 +82,8 @@ impl ReplaceRule {
             find,
             replace,
             literal,
+            include: Vec::new(),
+            exclude: Vec::new(),
         }
     }
 }

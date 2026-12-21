@@ -1,8 +1,9 @@
 use crate::config::Config;
-use crate::matcher::FilterMatcher;
+use crate::matcher::{FilterMatcher, WalkEntry, collect_entries};
 use crate::output::clean_windows_verbatim;
 use crate::updater::copy_to_clipboard;
-use std::fs::{self, File};
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -33,7 +34,10 @@ pub fn execute(opts: TreeOptions, config: &Config) -> io::Result<()> {
     if !opts.quiet && !opts.stdout {
         println!("Nexenal [Tree] scanning: {}", clean_scan_path);
     }
-    run_tree(root, "", 0, opts.max_depth, &mut tree_content, &matcher)?;
+
+    let entries = collect_entries(root, &matcher, true, opts.max_depth);
+    let children = index_children(&entries);
+    render_tree("", "", 0, opts.max_depth, &children, &mut tree_content);
 
     let line_count = tree_content.lines().count();
 
@@ -70,58 +74,72 @@ pub fn execute(opts: TreeOptions, config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn run_tree(
-    dir_path: &Path,
+fn index_children(entries: &[WalkEntry]) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+    let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for entry in entries {
+        let (parent, name) = match entry.rel_path.rsplit_once('/') {
+            Some((p, n)) => (p.to_string(), n.to_string()),
+            None => (String::new(), entry.rel_path.clone()),
+        };
+        let slot = map.entry(parent).or_default();
+        if entry.is_dir {
+            slot.0.push(name);
+        } else {
+            slot.1.push(name);
+        }
+    }
+    for (dirs, files) in map.values_mut() {
+        dirs.sort();
+        dirs.dedup();
+        files.sort();
+        files.dedup();
+    }
+    map
+}
+
+fn render_tree(
+    parent_rel: &str,
     prefix: &str,
     depth: usize,
     max_depth: Option<usize>,
+    children: &BTreeMap<String, (Vec<String>, Vec<String>)>,
     out: &mut String,
-    matcher: &FilterMatcher,
-) -> io::Result<()> {
+) {
     if let Some(limit) = max_depth
         && depth >= limit
     {
-        return Ok(());
+        return;
     }
 
-    let entries: Vec<_> = fs::read_dir(dir_path)?.filter_map(Result::ok).collect();
-    let mut entries: Vec<_> = entries
-        .into_iter()
-        .filter(|entry| !matcher.should_ignore(&entry.path()))
-        .collect();
+    let Some((dirs, files)) = children.get(parent_rel) else {
+        return;
+    };
 
-    entries.sort_by(|a, b| {
-        let a_is_dir = a.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        let b_is_dir = b.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        b_is_dir
-            .cmp(&a_is_dir)
-            .then(a.file_name().cmp(&b.file_name()))
-    });
+    let count = dirs.len() + files.len();
+    let mut row_idx = 0usize;
 
-    let count = entries.len();
-
-    for (i, entry) in entries.iter().enumerate() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        let is_last = i == count - 1;
+    for name in dirs {
+        row_idx += 1;
+        let is_last = row_idx == count;
         let connector = if is_last { "└── " } else { "├── " };
-
-        let display_name = if is_dir {
-            format!("{}/", name)
+        out.push_str(&format!("{}{}{}/\n", prefix, connector, name));
+        let next_prefix = if is_last {
+            format!("{}    ", prefix)
         } else {
-            name.clone()
+            format!("{}│   ", prefix)
         };
-        out.push_str(&format!("{}{}{}\n", prefix, connector, display_name));
-
-        if is_dir {
-            let new_prefix = if is_last {
-                format!("{}    ", prefix)
-            } else {
-                format!("{}│   ", prefix)
-            };
-            run_tree(&path, &new_prefix, depth + 1, max_depth, out, matcher)?;
-        }
+        let next_rel = if parent_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", parent_rel, name)
+        };
+        render_tree(&next_rel, &next_prefix, depth + 1, max_depth, children, out);
     }
-    Ok(())
+
+    for name in files {
+        row_idx += 1;
+        let is_last = row_idx == count;
+        let connector = if is_last { "└── " } else { "├── " };
+        out.push_str(&format!("{}{}{}\n", prefix, connector, name));
+    }
 }

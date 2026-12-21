@@ -1,12 +1,13 @@
-use crate::matcher::{FilterMatcher, collect_files};
+use crate::matcher::{FilterMatcher, WalkEntry, collect_entries};
 use crate::output::{OutputMode, normalize_rel_path};
 use crate::updater::copy_to_clipboard;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize)]
@@ -27,6 +28,7 @@ pub struct MapOptions {
     pub max_depth: usize,
     pub max_entries: usize,
     pub symbols: bool,
+    pub no_stats: bool,
     pub output: Option<String>,
     pub clipboard: bool,
     pub ignore: Vec<String>,
@@ -36,7 +38,14 @@ pub struct MapOptions {
 pub fn execute(opts: MapOptions, base_ignores: &[String]) -> io::Result<()> {
     let root = Path::new(&opts.dir);
     let matcher = FilterMatcher::new(base_ignores, &opts.ignore);
-    let summary = build_map(root, &matcher, opts.max_depth, opts.max_entries, opts.symbols)?;
+    let summary = build_map_with_options(
+        root,
+        &matcher,
+        opts.max_depth,
+        opts.max_entries,
+        opts.symbols,
+        !opts.no_stats,
+    )?;
 
     let rendered = match opts.mode {
         OutputMode::Json => serde_json::to_string_pretty(&summary).unwrap_or_default(),
@@ -77,43 +86,105 @@ pub fn build_map(
     max_entries: usize,
     include_symbols: bool,
 ) -> io::Result<MapSummary> {
+    build_map_with_options(root, matcher, max_depth, max_entries, include_symbols, true)
+}
+
+pub fn build_map_with_options(
+    root: &Path,
+    matcher: &FilterMatcher,
+    max_depth: usize,
+    max_entries: usize,
+    include_symbols: bool,
+    compute_stats: bool,
+) -> io::Result<MapSummary> {
     let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let project = abs
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_string());
 
-    let files = collect_files(root, matcher);
-    let stacks = detect_stacks(root, &files);
+    let entries = collect_entries(root, matcher, true, None);
+    let file_entries: Vec<&WalkEntry> = entries.iter().filter(|e| !e.is_dir).collect();
+    let files_paths: Vec<PathBuf> = file_entries.iter().map(|e| e.path.clone()).collect();
+    let stacks = detect_stacks(root, &files_paths);
 
-    let mut total_lines = 0usize;
-    let mut symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    for path in &files {
-        if let Ok(meta) = fs::metadata(path)
-            && meta.len() > 2 * 1024 * 1024
-        {
-            continue;
-        }
-        if let Ok(content) = fs::read_to_string(path) {
-            total_lines += content.lines().count();
-            if include_symbols {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let extracted = extract_symbols(&ext, &content);
-                if !extracted.is_empty() {
-                    let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
-                    symbols.insert(rel, extracted);
-                }
-            }
-        }
+    struct FileScan {
+        lines: usize,
+        symbols: Option<(String, Vec<String>)>,
     }
 
+    let (total_lines, symbols) = if compute_stats || include_symbols {
+        let per_file: Vec<FileScan> = file_entries
+            .par_iter()
+            .map(|entry| {
+                if let Ok(meta) = fs::metadata(&entry.path)
+                    && meta.len() > 2 * 1024 * 1024
+                {
+                    return FileScan {
+                        lines: 0,
+                        symbols: None,
+                    };
+                }
+
+                if include_symbols {
+                    let Ok(content) = fs::read_to_string(&entry.path) else {
+                        return FileScan {
+                            lines: 0,
+                            symbols: None,
+                        };
+                    };
+                    let lines = if compute_stats {
+                        content.lines().count()
+                    } else {
+                        0
+                    };
+                    let ext = entry
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let extracted = extract_symbols(&ext, &content);
+                    let sym_pair = if extracted.is_empty() {
+                        None
+                    } else {
+                        Some((entry.rel_path.clone(), extracted))
+                    };
+                    FileScan {
+                        lines,
+                        symbols: sym_pair,
+                    }
+                } else {
+                    let Ok(bytes) = fs::read(&entry.path) else {
+                        return FileScan {
+                            lines: 0,
+                            symbols: None,
+                        };
+                    };
+                    FileScan {
+                        lines: count_text_lines(&bytes),
+                        symbols: None,
+                    }
+                }
+            })
+            .collect();
+
+        let mut total = 0usize;
+        let mut sym_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for scan in per_file {
+            total += scan.lines;
+            if let Some((rel, syms)) = scan.symbols {
+                sym_map.insert(rel, syms);
+            }
+        }
+        (total, sym_map)
+    } else {
+        (0, BTreeMap::new())
+    };
+
+    let children = index_tree_children(&entries);
     let mut tree = format!("{}/\n", project);
-    render_compact_tree(root, "", 0, max_depth, max_entries, &mut tree, matcher)?;
+    render_compact_tree("", "", 0, max_depth, max_entries, &children, &mut tree);
 
     let approx_chars = tree.len()
         + symbols
@@ -125,12 +196,51 @@ pub fn build_map(
     Ok(MapSummary {
         project,
         stacks,
-        files: files.len(),
+        files: file_entries.len(),
         total_lines,
         estimated_tokens,
         tree,
         symbols,
     })
+}
+
+fn count_text_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let sample_len = bytes.len().min(8192);
+    if bytes[..sample_len].contains(&0) {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+fn index_tree_children(entries: &[WalkEntry]) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+    let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for entry in entries {
+        let (parent, name) = match entry.rel_path.rsplit_once('/') {
+            Some((p, n)) => (p.to_string(), n.to_string()),
+            None => (String::new(), entry.rel_path.clone()),
+        };
+        let slot = map.entry(parent).or_default();
+        if entry.is_dir {
+            slot.0.push(name);
+        } else {
+            slot.1.push(name);
+        }
+    }
+    for (dirs, files) in map.values_mut() {
+        dirs.sort();
+        dirs.dedup();
+        files.sort();
+        files.dedup();
+    }
+    map
 }
 
 fn render_text_map(summary: &MapSummary, compact_ai: bool) -> String {
@@ -169,84 +279,81 @@ fn render_text_map(summary: &MapSummary, compact_ai: bool) -> String {
 }
 
 fn render_compact_tree(
-    dir: &Path,
+    parent_rel: &str,
     prefix: &str,
     depth: usize,
     max_depth: usize,
     max_entries: usize,
+    children: &BTreeMap<String, (Vec<String>, Vec<String>)>,
     out: &mut String,
-    matcher: &FilterMatcher,
-) -> io::Result<()> {
+) {
     if depth >= max_depth {
-        return Ok(());
+        return;
     }
 
-    let mut entries: Vec<_> = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .filter(|e| !matcher.should_ignore(&e.path()))
-        .collect();
-
-    entries.sort_by(|a, b| {
-        let a_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let b_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        b_dir.cmp(&a_dir).then(a.file_name().cmp(&b.file_name()))
-    });
-
-    let dirs: Vec<_> = entries
-        .iter()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .collect();
-    let files: Vec<_> = entries
-        .iter()
-        .filter(|e| !e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .collect();
-
-    let collapse_files = files.len() > max_entries;
-    let visible_files = if collapse_files {
-        max_entries.min(files.len())
-    } else {
-        files.len()
+    let Some((dirs, files)) = children.get(parent_rel) else {
+        return;
     };
-    let hidden_count = files.len().saturating_sub(visible_files);
-    let total_rows = dirs.len() + visible_files + usize::from(hidden_count > 0);
+
+    let visible_dirs = dirs.len().min(max_entries);
+    let hidden_dirs = dirs.len().saturating_sub(visible_dirs);
+    let visible_files = files.len().min(max_entries);
+    let hidden_files = files.len().saturating_sub(visible_files);
+
+    let total_rows = visible_dirs
+        + usize::from(hidden_dirs > 0)
+        + visible_files
+        + usize::from(hidden_files > 0);
 
     let mut row_idx = 0usize;
 
-    for entry in &dirs {
+    for name in dirs.iter().take(visible_dirs) {
         row_idx += 1;
         let is_last = row_idx == total_rows;
         let connector = if is_last { "└── " } else { "├── " };
-        let name = entry.file_name().to_string_lossy().into_owned();
         out.push_str(&format!("{}{}{}/\n", prefix, connector, name));
         let next_prefix = if is_last {
             format!("{}    ", prefix)
         } else {
             format!("{}│   ", prefix)
         };
+        let next_rel = if parent_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", parent_rel, name)
+        };
         render_compact_tree(
-            &entry.path(),
+            &next_rel,
             &next_prefix,
             depth + 1,
             max_depth,
             max_entries,
+            children,
             out,
-            matcher,
-        )?;
+        );
     }
 
-    for entry in files.iter().take(visible_files) {
+    if hidden_dirs > 0 {
         row_idx += 1;
         let is_last = row_idx == total_rows;
         let connector = if is_last { "└── " } else { "├── " };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        out.push_str(&format!(
+            "{}{}... (+{} dirs)\n",
+            prefix, connector, hidden_dirs
+        ));
+    }
+
+    for name in files.iter().take(visible_files) {
+        row_idx += 1;
+        let is_last = row_idx == total_rows;
+        let connector = if is_last { "└── " } else { "├── " };
         out.push_str(&format!("{}{}{}\n", prefix, connector, name));
     }
 
-    if hidden_count > 0 {
+    if hidden_files > 0 {
         let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for entry in files.iter().skip(visible_files) {
-            let ext = entry
-                .path()
+        for name in files.iter().skip(visible_files) {
+            let ext = Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| format!(".{}", s))
@@ -260,12 +367,10 @@ fn render_compact_tree(
         out.push_str(&format!(
             "{}└── ... (+{} files: {})\n",
             prefix,
-            hidden_count,
+            hidden_files,
             breakdown.join(", ")
         ));
     }
-
-    Ok(())
 }
 
 pub fn detect_stacks(root: &Path, files: &[std::path::PathBuf]) -> Vec<String> {

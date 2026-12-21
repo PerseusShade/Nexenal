@@ -11,7 +11,7 @@ Built for polyglot repositories (Rust, Go, TypeScript/React, Python, static web)
 - **Parallel DAG Task Runner (`nexenal check`)** - Topological dependency scheduling (`depends_on`) with cycle detection, multi-threaded execution across independent branches, `--since <ref>` affected-only filtering, and `--graph` / `--mermaid` visualization.
 - **BLAKE3 Content-Addressed Cache** - Hashes task definitions, upstream dependency digests, and globbed `inputs` in parallel via Rayon + BLAKE3 (`.nexenal/cache.json`), verifying declared `outputs` before returning `CACHED` in milliseconds.
 - **Token-Minimal Git Diff (`nexenal diff`)** - Automatically strips lockfiles, build artifacts, binaries, and ignored paths, compacts unified diff boilerplate, and caps output via `--max-lines` (`--ai`, `--stat`, `--staged`, `--base`, `--json`).
-- **AI-First Output Mode (`--ai` / `--compact` & `--json`)** - Built-in ANSI stripping and diagnostic extractors for `tsc`, `vite`/`pnpm`, `cargo`, and `go`:
+- **AI-First Output Mode (`--ai` / `--compact` & `--json`)** - Built-in ANSI stripping, Turborepo prefix stripping, and diagnostic extractors for `tsc`, `eslint`, `vitest`, `vite`/`pnpm`, `cargo`, and `go`:
   - **1 line on success**: `OK [purge, audit, build-web(cached), test-go] (0.42s)`
   - **Filtered errors only on failure**, capped via `--max-errors` so one syntax error never floods an agent context window.
 - **Lexer-Aware Static Auditor (`nexenal audit`)** - Zero-LLM-token enforcement of repository conventions configured declaratively in `nexenal.toml`:
@@ -128,8 +128,8 @@ nexenal check build-web test-go --no-cache
 | :--- | :--- |
 | `nexenal check [tasks...]` | Run manifest tasks via parallel DAG + BLAKE3 cache (`--since`, `--graph`, `--mermaid`, `--ai`, `--json`, `--no-cache`, `-j`, `--fail-fast`, `--max-errors`) |
 | `nexenal diff` | Filtered, token-minimal git diff excluding lockfiles & ignored paths (`--staged`, `--base`, `--stat`, `--max-lines`, `--ai`, `--json`) |
-| `nexenal audit` | Execute static compliance rules from `nexenal.toml` (`--ai`, `--json`, `--max-errors`) |
-| `nexenal map` | Print compact architecture map to stdout (`--max-depth`, `--max-entries`, `--symbols`, `--ai`, `--json`, `-c`, `-o`) |
+| `nexenal audit` | Execute static compliance rules from `nexenal.toml` (`--since`, `--staged`, `--ai`, `--json`, `--max-errors`) |
+| `nexenal map` | Print compact architecture map to stdout (`--max-depth`, `--max-entries`, `--symbols`, `--no-stats`, `--ai`, `--json`, `-c`, `-o`) |
 | `nexenal doctor` | Verify local tools against `[toolchain]` SemVer constraints (`--ai`, `--json`) |
 | `nexenal init` | Auto-detect stacks and scaffold `nexenal.toml` (`--extends`, `--force`) |
 | `nexenal purge` | Built-in shorthand workflow: clean typographic characters + normalize whitespace/LF |

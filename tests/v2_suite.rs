@@ -4,7 +4,7 @@ use nexenal::commands::check::{self, CheckOptions, TaskStatus};
 use nexenal::commands::diff::{build_diff_report, compact_unified_diff};
 use nexenal::commands::doctor::{SemVer, extract_semver, satisfies_constraint};
 use nexenal::commands::init;
-use nexenal::commands::map::build_map;
+use nexenal::commands::map::{build_map, build_map_with_options};
 use nexenal::commands::{replace, trim};
 use nexenal::config::Config;
 use nexenal::dag::{
@@ -15,9 +15,9 @@ use nexenal::manifest::{
     AuditConfig, ForbidRule, IndentRule, JsonParityRule, MaxLinesRule, NoCommentsConfig, TaskDef,
     load_project_manifest,
 };
-use nexenal::matcher::FilterMatcher;
+use nexenal::matcher::{FilterMatcher, collect_files, expand_globs_with_gitignore};
 use nexenal::output::{OutputMode, strip_ansi};
-use nexenal::parsers::{ParserKind, extract_diagnostics};
+use nexenal::parsers::{ParserKind, extract_diagnostics, strip_turbo_prefix};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -772,4 +772,485 @@ inputs = ["backend/**"]
     let sample_patch = "diff --git a/src/a.rs b/src/a.rs\nindex 123..456 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
     let compact = compact_unified_diff(sample_patch);
     assert_eq!(compact, "--- src/a.rs\n@@ -1 +1 @@\n-old\n+new\n");
+}
+
+#[test]
+fn matcher_respects_gitignore_nested_and_keeps_hidden_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::write(root.join(".gitignore"), "custom_ignored/\n*.gen.ts\ndist/\n").unwrap();
+    fs::create_dir_all(root.join("custom_ignored")).unwrap();
+    fs::write(root.join("custom_ignored/secret.ts"), "export const x = 1;\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/keep.ts"), "export const ok = true;\n").unwrap();
+    fs::write(root.join("src/auto.gen.ts"), "export const gen = 1;\n").unwrap();
+
+    fs::create_dir_all(root.join("packages/web/local-cache")).unwrap();
+    fs::write(root.join("packages/web/.gitignore"), "local-cache/\n").unwrap();
+    fs::write(root.join("packages/web/local-cache/tmp.ts"), "x\n").unwrap();
+    fs::write(root.join("packages/web/index.ts"), "export const w = 1;\n").unwrap();
+
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    fs::write(root.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+
+    fs::create_dir_all(root.join("dist")).unwrap();
+    fs::write(root.join("dist/bundle.js"), "console.log(1);\n").unwrap();
+
+    let matcher = FilterMatcher::new(&[], &[]);
+    let files = collect_files(root, &matcher);
+    let rels: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+
+    assert!(rels.contains(&"src/keep.ts".to_string()), "rels: {:?}", rels);
+    assert!(rels.contains(&"packages/web/index.ts".to_string()), "rels: {:?}", rels);
+    assert!(
+        rels.contains(&".github/workflows/ci.yml".to_string()),
+        "hidden files should still be kept: {:?}",
+        rels
+    );
+    assert!(!rels.contains(&"custom_ignored/secret.ts".to_string()));
+    assert!(!rels.contains(&"src/auto.gen.ts".to_string()));
+    assert!(!rels.contains(&"packages/web/local-cache/tmp.ts".to_string()));
+    assert!(!rels.contains(&"dist/bundle.js".to_string()));
+
+    let outputs = expand_globs_with_gitignore(
+        root,
+        &["dist/**/*.js".to_string()],
+        &[],
+        &matcher,
+        false,
+    )
+    .unwrap();
+    assert_eq!(outputs.len(), 1);
+
+    let map = build_map(root, &matcher, 4, 15, false).unwrap();
+    assert!(!map.tree.contains("custom_ignored"));
+    assert!(!map.tree.contains("local-cache"));
+    assert!(map.tree.contains("keep.ts"));
+}
+
+#[test]
+fn map_collapses_dense_subdirectories_and_supports_no_stats() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::create_dir_all(root.join("packages")).unwrap();
+    for i in 0..10 {
+        let sub = root.join(format!("packages/pkg_{:02}", i));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("index.ts"), "export const x = 1;\nexport const y = 2;\n").unwrap();
+    }
+    for i in 0..6 {
+        fs::write(root.join(format!("packages/f{}.ts", i)), "export const a = 1;\n").unwrap();
+    }
+
+    let matcher = FilterMatcher::new(&[], &[]);
+    let summary = build_map(root, &matcher, 4, 3, false).unwrap();
+    assert!(
+        summary.tree.contains("... (+7 dirs)"),
+        "expected collapsed dirs in tree:\n{}",
+        summary.tree
+    );
+    assert!(
+        summary.tree.contains("... (+3 files:"),
+        "expected collapsed files in tree:\n{}",
+        summary.tree
+    );
+    assert_eq!(summary.files, 16);
+    assert_eq!(summary.total_lines, 26);
+
+    let fast = build_map_with_options(root, &matcher, 4, 3, false, false).unwrap();
+    assert_eq!(fast.files, 16);
+    assert_eq!(fast.total_lines, 0);
+    assert!(fast.tree.contains("... (+7 dirs)"));
+}
+
+#[test]
+fn parsers_strip_turbo_prefixes_and_parse_eslint_and_vitest() {
+    assert_eq!(
+        ParserKind::from_str_or_cmd(Some("eslint"), None),
+        ParserKind::Eslint
+    );
+    assert_eq!(
+        ParserKind::from_str_or_cmd(Some("vitest"), None),
+        ParserKind::Vitest
+    );
+    assert_eq!(
+        ParserKind::from_str_or_cmd(None, Some("pnpm exec eslint .")),
+        ParserKind::Eslint
+    );
+    assert_eq!(
+        ParserKind::from_str_or_cmd(None, Some("pnpm vitest run")),
+        ParserKind::Vitest
+    );
+    assert_eq!(
+        ParserKind::from_str_or_cmd(None, Some("pnpm vite build")),
+        ParserKind::Vite
+    );
+
+    assert_eq!(
+        strip_turbo_prefix("web:check-types: src/App.tsx(10,2): error TS2339: nope"),
+        "src/App.tsx(10,2): error TS2339: nope"
+    );
+    assert_eq!(
+        strip_turbo_prefix("@chesscad/ui:lint:   12:5  error  Bad  no-any"),
+        "  12:5  error  Bad  no-any"
+    );
+    assert_eq!(
+        strip_turbo_prefix("C:\\repo\\src\\App.tsx:10:5: error"),
+        "C:\\repo\\src\\App.tsx:10:5: error"
+    );
+    assert_eq!(
+        strip_turbo_prefix("src/App.tsx:42:10 - error TS2339: nope"),
+        "src/App.tsx:42:10 - error TS2339: nope"
+    );
+
+    let turbo_tsc = "\
+web:check-types: src/App.tsx(42,10): error TS2339: Property 'foo' does not exist.
+@chesscad/core:check-types: src/board.ts:12:3 - error TS2322: Type 'string' is not assignable.
+";
+    let tsc_diags = extract_diagnostics(ParserKind::Tsc, turbo_tsc, 1);
+    assert_eq!(tsc_diags.len(), 2);
+    assert_eq!(tsc_diags[0].file.as_deref(), Some("src/App.tsx"));
+    assert_eq!(tsc_diags[0].code.as_deref(), Some("TS2339"));
+    assert_eq!(tsc_diags[1].file.as_deref(), Some("src/board.ts"));
+    assert_eq!(tsc_diags[1].code.as_deref(), Some("TS2322"));
+
+    let eslint_stylish = "\
+@chesscad/web:lint: C:\\repo\\src\\App.tsx
+@chesscad/web:lint:   12:5   error    Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+@chesscad/web:lint:   18:10  warning  'foo' is defined but never used           no-unused-vars
+@chesscad/web:lint:
+@chesscad/web:lint: ✖ 2 problems (1 error, 1 warning)
+";
+    let eslint_diags = extract_diagnostics(ParserKind::Eslint, eslint_stylish, 1);
+    assert_eq!(eslint_diags.len(), 2);
+    assert_eq!(eslint_diags[0].file.as_deref(), Some("C:/repo/src/App.tsx"));
+    assert_eq!(eslint_diags[0].line, Some(12));
+    assert_eq!(eslint_diags[0].column, Some(5));
+    assert_eq!(
+        eslint_diags[0].code.as_deref(),
+        Some("@typescript-eslint/no-explicit-any")
+    );
+    assert_eq!(eslint_diags[1].code.as_deref(), Some("no-unused-vars"));
+
+    let eslint_unix = "src/a.ts:3:7: Missing semicolon [Error/semi]\n";
+    let unix_diags = extract_diagnostics(ParserKind::Eslint, eslint_unix, 1);
+    assert_eq!(unix_diags.len(), 1);
+    assert_eq!(unix_diags[0].file.as_deref(), Some("src/a.ts"));
+    assert_eq!(unix_diags[0].line, Some(3));
+    assert_eq!(unix_diags[0].code.as_deref(), Some("semi"));
+
+    let eslint_compact = "src/b.ts: line 9, col 2, Error - Unexpected console statement. (no-console)\n";
+    let compact_diags = extract_diagnostics(ParserKind::Eslint, eslint_compact, 1);
+    assert_eq!(compact_diags.len(), 1);
+    assert_eq!(compact_diags[0].file.as_deref(), Some("src/b.ts"));
+    assert_eq!(compact_diags[0].line, Some(9));
+    assert_eq!(compact_diags[0].code.as_deref(), Some("no-console"));
+
+    let vitest_raw = "\
+@chesscad/core:test:  × src/engine.test.ts > Engine > computes legal moves
+@chesscad/core:test: ⎯⎯⎯ Failed Tests 1 ⎯⎯⎯
+@chesscad/core:test:  FAIL  src/engine.test.ts > Engine > computes legal moves
+@chesscad/core:test: AssertionError: expected 20 to be 21 // Object.is equality
+@chesscad/core:test:  ❯ src/engine.test.ts:42:18
+@chesscad/core:test: ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+@chesscad/core:test: Test Files  1 failed (1)
+";
+    let vitest_diags = extract_diagnostics(ParserKind::Vitest, vitest_raw, 1);
+    assert_eq!(vitest_diags.len(), 1, "diags: {:?}", vitest_diags);
+    assert_eq!(vitest_diags[0].file.as_deref(), Some("src/engine.test.ts"));
+    assert_eq!(vitest_diags[0].line, Some(42));
+    assert_eq!(vitest_diags[0].column, Some(18));
+    assert_eq!(vitest_diags[0].code.as_deref(), Some("vitest"));
+    assert!(vitest_diags[0].message.contains("Engine > computes legal moves"));
+    assert!(vitest_diags[0].message.contains("AssertionError: expected 20 to be 21"));
+}
+
+#[test]
+fn comment_lexer_handles_jsx_apostrophes_and_multiline_escapes() {
+    let tsx_src = "\
+export function Banner() {
+    return (
+        <div>
+            <p>L'echiquier est pret</p>
+            <a href=\"https://example.com//docs\">Docs</a>
+        </div>
+    );
+}
+// real comment on line 9
+";
+    let diags = scan_comments_in_source("src/Banner.tsx", "tsx", tsx_src, &[]);
+    assert_eq!(diags.len(), 1, "unexpected diags: {:?}", diags);
+    assert_eq!(diags[0].line, Some(9));
+
+    let js_continued = "const a = 'hello \\\n// not a comment';\r\nconst b = \"hi \\\r\n// still not a comment\";\r\nconst c = `tmpl\n// also not a comment\n`;\n";
+    assert!(
+        scan_comments_in_source("src/str.ts", "ts", js_continued, &[]).is_empty()
+    );
+
+    let rust_multiline = "const S: &str = \"line1\n// not a comment\n\";\n";
+    assert!(
+        scan_comments_in_source("src/s.rs", "rs", rust_multiline, &[]).is_empty()
+    );
+}
+
+#[test]
+fn audit_incremental_since_and_staged_and_json_parity() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    fs::create_dir_all(root.join("src/locales")).unwrap();
+    fs::write(root.join("src/legacy.ts"), "// legacy comment\nexport const old = 1;\n").unwrap();
+    fs::write(root.join("src/clean.ts"), "export const clean = 1;\n").unwrap();
+    fs::write(root.join("src/locales/en.json"), r#"{"ok": "OK"}"#).unwrap();
+    fs::write(root.join("src/locales/fr.json"), r#"{"ok": "OK"}"#).unwrap();
+    fs::write(
+        root.join("nexenal.toml"),
+        r#"
+[audit.no_comments]
+enabled = true
+include = ["src/**/*.ts"]
+
+[[audit.json_parity]]
+id = "locales"
+files = ["src/locales/*.json"]
+"#,
+    )
+    .unwrap();
+
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let bin = env!("CARGO_BIN_EXE_nexenal");
+
+    let full_out = std::process::Command::new(bin)
+        .args(["audit", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(!full_out.status.success());
+
+    fs::write(root.join("src/clean.ts"), "export const clean = 2;\n").unwrap();
+    let since_ok = std::process::Command::new(bin)
+        .args(["audit", "--since", "HEAD", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        since_ok.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&since_ok.stdout),
+        String::from_utf8_lossy(&since_ok.stderr)
+    );
+
+    fs::write(root.join("src/clean.ts"), "// bad new comment\nexport const clean = 2;\n").unwrap();
+    let since_fail = std::process::Command::new(bin)
+        .args(["audit", "--since", "HEAD", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(!since_fail.status.success());
+    let fail_stdout = String::from_utf8_lossy(&since_fail.stdout);
+    assert!(fail_stdout.contains("src/clean.ts:1"), "got: {}", fail_stdout);
+    assert!(!fail_stdout.contains("src/legacy.ts"), "got: {}", fail_stdout);
+
+    git(&["add", "src/clean.ts"]);
+    let staged_fail = std::process::Command::new(bin)
+        .args(["audit", "--staged", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(!staged_fail.status.success());
+    let staged_stdout = String::from_utf8_lossy(&staged_fail.stdout);
+    assert!(staged_stdout.contains("src/clean.ts:1"), "got: {}", staged_stdout);
+
+    fs::write(root.join("src/clean.ts"), "export const clean = 2;\n").unwrap();
+    git(&["add", "src/clean.ts"]);
+    fs::write(
+        root.join("src/locales/en.json"),
+        r#"{"ok": "OK", "extra": "Extra"}"#,
+    )
+    .unwrap();
+    let parity_fail = std::process::Command::new(bin)
+        .args(["audit", "--since", "HEAD", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(!parity_fail.status.success());
+    let parity_stdout = String::from_utf8_lossy(&parity_fail.stdout);
+    assert!(
+        parity_stdout.contains("src/locales/fr.json") && parity_stdout.contains("extra"),
+        "expected json_parity failure on untouched sibling locale, got: {}",
+        parity_stdout
+    );
+}
+
+#[test]
+fn replace_weird_chars_protects_code_apostrophes_and_cleans_prose() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/app.ts"),
+        "export const msg = 'L\u{2019}echiquier\u{00A0}\u{2014}\u{00A0}ok';\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("README.md"),
+        "L\u{2019}echiquier\u{00A0}\u{2014}\u{00A0}guide\n",
+    )
+    .unwrap();
+
+    let cfg = Config::default();
+    replace::execute(
+        replace::ReplaceOptions {
+            ext: "*".into(),
+            dir: root.to_string_lossy().into_owned(),
+            ignore: vec![],
+            ruleset: Some("weird-chars".into()),
+            rule: None,
+            find: None,
+            replace: None,
+            use_regex: false,
+            dry_run: false,
+            quiet: true,
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    let ts_after = fs::read_to_string(root.join("src/app.ts")).unwrap();
+    assert_eq!(
+        ts_after,
+        "export const msg = 'L\u{2019}echiquier - ok';\n",
+        "code apostrophe should be preserved while spaces/dashes are cleaned"
+    );
+
+    let md_after = fs::read_to_string(root.join("README.md")).unwrap();
+    assert_eq!(md_after, "L'echiquier - guide\n");
+}
+
+#[test]
+fn turbo_auto_parser_combines_tsc_eslint_and_vitest() {
+    assert_eq!(
+        ParserKind::from_str_or_cmd(None, Some("pnpm turbo run check-types lint test")),
+        ParserKind::Auto
+    );
+    assert_eq!(
+        ParserKind::from_str_or_cmd(Some("turbo"), None),
+        ParserKind::Auto
+    );
+
+    let mixed_turbo = "\
+web:check-types: src/App.tsx(14,3): error TS2339: Property 'bar' does not exist.
+@chesscad/ui:lint: src/Button.tsx
+@chesscad/ui:lint:   8:5  error  Unexpected any  @typescript-eslint/no-explicit-any
+@chesscad/core:test:  FAIL  src/board.test.ts > Board > parses fen
+@chesscad/core:test: AssertionError: expected false to be true
+@chesscad/core:test:  ❯ src/board.test.ts:22:10
+";
+    let diags = extract_diagnostics(ParserKind::Auto, mixed_turbo, 1);
+    assert_eq!(diags.len(), 3, "diags: {:?}", diags);
+    assert!(diags.iter().any(|d| d.code.as_deref() == Some("TS2339")));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_deref() == Some("@typescript-eslint/no-explicit-any"))
+    );
+    assert!(diags.iter().any(|d| d.code.as_deref() == Some("vitest")));
+}
+
+#[test]
+fn check_since_propagates_incremental_audit_without_poisoning_cache() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/legacy.ts"), "// legacy comment\nexport const old = 1;\n").unwrap();
+    fs::write(root.join("src/app.ts"), "export const v = 1;\n").unwrap();
+    fs::write(
+        root.join("nexenal.toml"),
+        r#"
+[audit.no_comments]
+enabled = true
+include = ["src/**/*.ts"]
+
+[tasks.audit]
+builtin = "audit"
+inputs = ["src/**/*.ts", "nexenal.toml"]
+"#,
+    )
+    .unwrap();
+
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    fs::write(root.join("src/app.ts"), "export const v = 2;\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_nexenal");
+
+    let since_out = std::process::Command::new(bin)
+        .args(["check", "--since", "HEAD", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        since_out.status.success(),
+        "incremental check --since should pass: {}\n{}",
+        String::from_utf8_lossy(&since_out.stdout),
+        String::from_utf8_lossy(&since_out.stderr)
+    );
+
+    let full_out = std::process::Command::new(bin)
+        .args(["check", "--ai", "--dir", &root.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        !full_out.status.success(),
+        "full check must still catch legacy.ts and not use an incremental cache entry"
+    );
+    let full_stdout = String::from_utf8_lossy(&full_out.stdout);
+    assert!(full_stdout.contains("src/legacy.ts:1"), "got: {}", full_stdout);
 }

@@ -65,6 +65,10 @@ pub enum Commands {
         dir: String,
         #[arg(short, long, help = "Explicit path to a nexenal.toml manifest")]
         manifest: Option<String>,
+        #[arg(long, value_name = "REF", conflicts_with = "staged", help = "Audit only files changed since git REF (e.g. main, HEAD)")]
+        since: Option<String>,
+        #[arg(long, conflicts_with = "since", help = "Audit only git staged files")]
+        staged: bool,
         #[arg(long, default_value_t = 25, help = "Maximum number of violations displayed")]
         max_errors: usize,
         #[arg(long, alias = "compact", help = "Emit token-minimal AI-friendly output")]
@@ -79,10 +83,12 @@ pub enum Commands {
         dir: String,
         #[arg(long, default_value_t = 4, help = "Maximum directory depth")]
         max_depth: usize,
-        #[arg(long, default_value_t = 15, help = "Collapse directories exceeding this number of files")]
+        #[arg(long, default_value_t = 15, help = "Collapse directories exceeding this number of files or subdirectories")]
         max_entries: usize,
         #[arg(long, help = "Include top-level exported symbols per source file")]
         symbols: bool,
+        #[arg(long, help = "Skip reading file contents for line statistics (tree only)")]
+        no_stats: bool,
         #[arg(short, long, help = "Write output to a file instead of stdout")]
         output: Option<String>,
         #[arg(short, long, help = "Additional ignore glob patterns")]

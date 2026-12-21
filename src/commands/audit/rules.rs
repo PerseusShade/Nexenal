@@ -1,4 +1,4 @@
-use crate::commands::audit::read_text_file;
+use crate::commands::audit::{filter_by_rel_set, read_text_file};
 use crate::manifest::{ForbidRule, IndentRule, JsonParityRule, MaxLinesRule};
 use crate::matcher::{FilterMatcher, expand_globs};
 use crate::output::{Diagnostic, normalize_rel_path};
@@ -13,6 +13,7 @@ pub(crate) fn check_forbid(
     root: &Path,
     rule: &ForbidRule,
     matcher: &FilterMatcher,
+    only_rel_files: Option<&BTreeSet<String>>,
 ) -> Result<(Vec<PathBuf>, Vec<Diagnostic>), String> {
     let pattern = if rule.regex {
         rule.pattern.clone()
@@ -24,7 +25,11 @@ pub(crate) fn check_forbid(
         .build()
         .map_err(|e| format!("Invalid forbid rule '{}' pattern: {}", rule.id, e))?;
 
-    let files = expand_globs(root, &rule.include, &rule.exclude, matcher)?;
+    let files = filter_by_rel_set(
+        root,
+        expand_globs(root, &rule.include, &rule.exclude, matcher)?,
+        only_rel_files,
+    );
     let msg = rule
         .message
         .clone()
@@ -60,9 +65,20 @@ pub(crate) fn check_json_parity(
     root: &Path,
     rule: &JsonParityRule,
     matcher: &FilterMatcher,
+    only_rel_files: Option<&BTreeSet<String>>,
 ) -> Result<(Vec<PathBuf>, Vec<Diagnostic>), String> {
     let files = expand_globs(root, &rule.files, &[], matcher)?;
     let mut diags = Vec::new();
+
+    if let Some(allowed) = only_rel_files {
+        let any_touched = files.iter().any(|path| {
+            let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
+            allowed.contains(&rel)
+        });
+        if !any_touched {
+            return Ok((Vec::new(), diags));
+        }
+    }
 
     if files.len() < 2 {
         return Ok((files, diags));
@@ -184,6 +200,7 @@ pub(crate) fn check_indent(
     root: &Path,
     rule: &IndentRule,
     matcher: &FilterMatcher,
+    only_rel_files: Option<&BTreeSet<String>>,
 ) -> Result<(Vec<PathBuf>, Vec<Diagnostic>), String> {
     let style = rule.style.trim().to_ascii_lowercase();
     if style != "spaces" && style != "tabs" {
@@ -197,7 +214,11 @@ pub(crate) fn check_indent(
         .id
         .clone()
         .unwrap_or_else(|| format!("indent-{}", style));
-    let files = expand_globs(root, &rule.include, &rule.exclude, matcher)?;
+    let files = filter_by_rel_set(
+        root,
+        expand_globs(root, &rule.include, &rule.exclude, matcher)?,
+        only_rel_files,
+    );
 
     let diags: Vec<Diagnostic> = files
         .par_iter()
@@ -273,12 +294,17 @@ pub(crate) fn check_max_lines(
     root: &Path,
     rule: &MaxLinesRule,
     matcher: &FilterMatcher,
+    only_rel_files: Option<&BTreeSet<String>>,
 ) -> Result<(Vec<PathBuf>, Vec<Diagnostic>), String> {
     let code = rule
         .id
         .clone()
         .unwrap_or_else(|| "max-file-lines".to_string());
-    let files = expand_globs(root, &rule.include, &rule.exclude, matcher)?;
+    let files = filter_by_rel_set(
+        root,
+        expand_globs(root, &rule.include, &rule.exclude, matcher)?,
+        only_rel_files,
+    );
 
     let diags: Vec<Diagnostic> = files
         .par_iter()

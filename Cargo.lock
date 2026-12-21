@@ -972,6 +972,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1136,12 +1152,13 @@ dependencies = [
 
 [[package]]
 name = "nexenal"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "blake3",
  "clap",
  "cli-clipboard",
  "globset",
+ "ignore",
  "rayon",
  "regex",
  "reqwest",
@@ -1150,7 +1167,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
- "walkdir",
 ]
 
 [[package]]

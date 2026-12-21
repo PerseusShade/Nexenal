@@ -1,6 +1,6 @@
 [package]
 name = "nexenal"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "Fast polyglot task runner, content-addressed cache, static auditor, and AI-first developer CLI"
 license = "MIT"
@@ -15,6 +15,7 @@ blake3 = "1.5"
 clap = { version = "4.6.0", features = ["derive"] }
 cli-clipboard = "0.4"
 globset = "0.4"
+ignore = "0.4"
 rayon = "1.10"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
@@ -22,7 +23,6 @@ self_update = { version = "0.41.0", features = ["archive-tar", "archive-zip", "c
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 toml = "0.8"
-walkdir = "2.5"
 
 [dev-dependencies]
 tempfile = "3.15"

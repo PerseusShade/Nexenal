@@ -1,5 +1,7 @@
 use crate::config::{Config, ReplaceRule};
-use crate::matcher::{FilterMatcher, collect_files};
+use crate::matcher::{FilterMatcher, build_glob_set, collect_files};
+use crate::output::normalize_rel_path;
+use globset::{Candidate, GlobSet};
 use regex::Regex;
 use std::fs;
 use std::io;
@@ -24,6 +26,25 @@ struct CompiledRule {
     find: String,
     replace: String,
     regex: Option<Regex>,
+    include: Option<GlobSet>,
+    exclude: Option<GlobSet>,
+}
+
+impl CompiledRule {
+    fn applies_to(&self, rel_norm: &str) -> bool {
+        let candidate = Candidate::new(rel_norm);
+        if let Some(ref inc) = self.include
+            && !inc.is_match_candidate(&candidate)
+        {
+            return false;
+        }
+        if let Some(ref exc) = self.exclude
+            && exc.is_match_candidate(&candidate)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 pub fn execute(opts: ReplaceOptions, config: &Config) -> io::Result<()> {
@@ -76,6 +97,23 @@ pub fn execute(opts: ReplaceOptions, config: &Config) -> io::Result<()> {
         if r.find.is_empty() {
             continue;
         }
+        let include = if r.include.is_empty() {
+            None
+        } else {
+            Some(
+                build_glob_set(&r.include)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            )
+        };
+        let exclude = if r.exclude.is_empty() {
+            None
+        } else {
+            Some(
+                build_glob_set(&r.exclude)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            )
+        };
+
         if r.literal {
             if r.find == r.replace {
                 continue;
@@ -84,6 +122,8 @@ pub fn execute(opts: ReplaceOptions, config: &Config) -> io::Result<()> {
                 find: r.find,
                 replace: r.replace,
                 regex: None,
+                include,
+                exclude,
             });
         } else {
             let re = Regex::new(&r.find).map_err(|e| {
@@ -96,6 +136,8 @@ pub fn execute(opts: ReplaceOptions, config: &Config) -> io::Result<()> {
                 find: r.find,
                 replace: r.replace,
                 regex: Some(re),
+                include,
+                exclude,
             });
         }
     }
@@ -124,10 +166,11 @@ pub fn execute(opts: ReplaceOptions, config: &Config) -> io::Result<()> {
             continue;
         }
 
-        let count = execute_replacements_in_file(&path, &compiled_rules, opts.dry_run)?;
+        let rel_path = path.strip_prefix(root).unwrap_or(&path);
+        let rel_norm = normalize_rel_path(rel_path);
+        let count = execute_replacements_in_file(&path, &rel_norm, &compiled_rules, opts.dry_run)?;
         if count > 0 {
             if !opts.quiet {
-                let rel_path = path.strip_prefix(root).unwrap_or(&path);
                 println!(
                     "  [MODIFIED] {} ({} substitutions)",
                     rel_path.display(),
@@ -157,9 +200,15 @@ pub fn execute(opts: ReplaceOptions, config: &Config) -> io::Result<()> {
 
 fn execute_replacements_in_file(
     path: &Path,
+    rel_norm: &str,
     rules: &[CompiledRule],
     dry_run: bool,
 ) -> io::Result<usize> {
+    let applicable: Vec<&CompiledRule> = rules.iter().filter(|r| r.applies_to(rel_norm)).collect();
+    if applicable.is_empty() {
+        return Ok(0);
+    }
+
     if let Ok(meta) = fs::metadata(path)
         && meta.len() > MAX_FILE_BYTES
     {
@@ -174,7 +223,7 @@ fn execute_replacements_in_file(
     let mut modified = content.clone();
     let mut total_replacements = 0usize;
 
-    for rule in rules {
+    for rule in applicable {
         if let Some(ref re) = rule.regex {
             let count = re.find_iter(&modified).count();
             if count > 0 {

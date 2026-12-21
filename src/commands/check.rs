@@ -11,7 +11,7 @@ use crate::matcher::FilterMatcher;
 use crate::output::{Diagnostic, OutputMode, format_duration};
 use crate::parsers::{ParserKind, extract_diagnostics};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -60,7 +60,7 @@ pub fn execute(
     opts: CheckOptions,
 ) -> Result<CheckReport, String> {
     let start = Instant::now();
-    let target_tasks = if let Some(ref git_ref) = opts.since {
+    let (target_tasks, since_changed) = if let Some(ref git_ref) = opts.since {
         let changed = changed_files_since(&loaded.root_dir, git_ref)?;
         let affected = select_affected_tasks(&loaded.manifest.tasks, &changed, &opts.tasks)?;
         if affected.is_empty() {
@@ -92,9 +92,10 @@ pub fn execute(
             }
             return Ok(report);
         }
-        affected
+        let changed_set: BTreeSet<String> = changed.into_iter().collect();
+        (affected, Some(changed_set))
     } else {
-        opts.tasks.clone()
+        (opts.tasks.clone(), None)
     };
 
     let plan = build_plan(&loaded.manifest.tasks, &target_tasks)?;
@@ -142,8 +143,14 @@ pub fn execute(
         }
 
         let task_start = Instant::now();
-        let cacheable = !opts.no_cache && def.is_cacheable();
-        let fingerprint = if def.is_cacheable() {
+        let is_incremental_audit = since_changed.is_some()
+            && def
+                .builtin
+                .as_deref()
+                .map(|b| b.trim().eq_ignore_ascii_case("audit"))
+                .unwrap_or(false);
+        let cacheable = !opts.no_cache && !is_incremental_audit && def.is_cacheable();
+        let fingerprint = if !is_incremental_audit && def.is_cacheable() {
             match compute_task_fingerprint(&loaded.root_dir, name, def, dep_hashes, &matcher) {
                 Ok(fp) => Some(fp),
                 Err(err) => {
@@ -182,7 +189,13 @@ pub fn execute(
             }
         }
 
-        let (ok, diagnostics) = run_single_task(loaded, &merged_cfg, &matcher, def);
+        let (ok, diagnostics) = run_single_task(
+            loaded,
+            &merged_cfg,
+            &matcher,
+            def,
+            since_changed.as_ref(),
+        );
         let duration_ms = task_start.elapsed().as_millis();
 
         if ok {
@@ -256,9 +269,17 @@ fn run_single_task(
     merged_cfg: &Config,
     matcher: &FilterMatcher,
     def: &TaskDef,
+    since_changed: Option<&BTreeSet<String>>,
 ) -> (bool, Vec<Diagnostic>) {
     if let Some(ref builtin) = def.builtin {
-        return run_builtin_task(loaded, merged_cfg, matcher, builtin, def.cwd.as_deref());
+        return run_builtin_task(
+            loaded,
+            merged_cfg,
+            matcher,
+            builtin,
+            def.cwd.as_deref(),
+            since_changed,
+        );
     }
 
     let Some(ref cmd_str) = def.cmd else {
@@ -296,6 +317,7 @@ fn run_builtin_task(
     matcher: &FilterMatcher,
     builtin: &str,
     cwd: Option<&str>,
+    since_changed: Option<&BTreeSet<String>>,
 ) -> (bool, Vec<Diagnostic>) {
     let target_dir = match cwd {
         Some(sub) => loaded.root_dir.join(sub),
@@ -350,10 +372,32 @@ fn run_builtin_task(
             Ok(_) => (true, Vec::new()),
             Err(e) => (false, vec![Diagnostic::message_only(e.to_string())]),
         },
-        "audit" => match audit::run_audit(&target_dir, &loaded.manifest.audit, matcher) {
-            Ok(report) => (report.ok, report.violations),
-            Err(e) => (false, vec![Diagnostic::message_only(e)]),
-        },
+        "audit" => {
+            let scoped_changed: Option<BTreeSet<String>> = since_changed.map(|files| match cwd {
+                Some(sub) => {
+                    let prefix = format!(
+                        "{}/",
+                        sub.replace('\\', "/")
+                            .trim_start_matches("./")
+                            .trim_end_matches('/')
+                    );
+                    files
+                        .iter()
+                        .filter_map(|f| f.strip_prefix(&prefix).map(String::from))
+                        .collect()
+                }
+                None => files.clone(),
+            });
+            match audit::run_audit_filtered(
+                &target_dir,
+                &loaded.manifest.audit,
+                matcher,
+                scoped_changed.as_ref(),
+            ) {
+                Ok(report) => (report.ok, report.violations),
+                Err(e) => (false, vec![Diagnostic::message_only(e)]),
+            }
+        }
         "doctor" => {
             let report = doctor::run_doctor(&loaded.manifest.toolchain);
             let diags = report

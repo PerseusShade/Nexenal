@@ -107,7 +107,38 @@
             "Weird apostrophe": {
                 "find": "’",
                 "replace": "'",
-                "literal": true
+                "literal": true,
+                "exclude": [
+                    "*.ts",
+                    "*.tsx",
+                    "*.js",
+                    "*.jsx",
+                    "*.mjs",
+                    "*.cjs",
+                    "*.mts",
+                    "*.cts",
+                    "*.py",
+                    "*.rs",
+                    "*.go",
+                    "*.sql",
+                    "*.sh",
+                    "*.bash",
+                    "*.zsh",
+                    "*.rb",
+                    "*.php",
+                    "*.c",
+                    "*.cpp",
+                    "*.h",
+                    "*.hpp",
+                    "*.java",
+                    "*.kt",
+                    "*.cs",
+                    "*.swift",
+                    "*.dart",
+                    "*.vue",
+                    "*.svelte",
+                    "*.astro"
+                ]
             }
         },
         "rulesets": {

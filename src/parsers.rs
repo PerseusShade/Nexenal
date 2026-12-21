@@ -8,6 +8,8 @@ pub enum ParserKind {
     Auto,
     Tsc,
     Vite,
+    Eslint,
+    Vitest,
     Cargo,
     Go,
     Generic,
@@ -17,8 +19,11 @@ impl ParserKind {
     pub fn from_str_or_cmd(declared: Option<&str>, cmd: Option<&str>) -> Self {
         if let Some(raw) = declared {
             match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" | "turbo" => return Self::Auto,
                 "tsc" | "typescript" => return Self::Tsc,
-                "vite" | "pnpm" | "npm" | "eslint" => return Self::Vite,
+                "eslint" => return Self::Eslint,
+                "vitest" => return Self::Vitest,
+                "vite" | "pnpm" | "npm" => return Self::Vite,
                 "cargo" | "rust" | "rustc" | "clippy" => return Self::Cargo,
                 "go" | "golang" => return Self::Go,
                 "generic" => return Self::Generic,
@@ -28,8 +33,17 @@ impl ParserKind {
 
         if let Some(c) = cmd {
             let lower = c.to_ascii_lowercase();
+            if lower.contains("turbo") {
+                return Self::Auto;
+            }
             if lower.contains("tsc") {
                 return Self::Tsc;
+            }
+            if lower.contains("vitest") {
+                return Self::Vitest;
+            }
+            if lower.contains("eslint") {
+                return Self::Eslint;
             }
             if lower.contains("cargo") || lower.contains("rustc") {
                 return Self::Cargo;
@@ -37,11 +51,7 @@ impl ParserKind {
             if lower.starts_with("go ") || lower.contains(" go ") || lower.contains("&& go ") {
                 return Self::Go;
             }
-            if lower.contains("vite")
-                || lower.contains("pnpm")
-                || lower.contains("npm")
-                || lower.contains("eslint")
-            {
+            if lower.contains("vite") || lower.contains("pnpm") || lower.contains("npm") {
                 return Self::Vite;
             }
         }
@@ -50,14 +60,41 @@ impl ParserKind {
     }
 }
 
-pub fn extract_diagnostics(kind: ParserKind, raw_output: &str, exit_code: i32) -> Vec<Diagnostic> {
+pub fn strip_turbo_prefix(line: &str) -> &str {
+    static TURBO_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TURBO_PREFIX_RE.get_or_init(|| {
+        Regex::new(r"^(?:@[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+|[a-zA-Z0-9][a-zA-Z0-9._-]*):[a-zA-Z][a-zA-Z0-9._:-]*:(?: |$)").unwrap()
+    });
+    if let Some(m) = re.find(line) {
+        &line[m.end()..]
+    } else {
+        line
+    }
+}
+
+fn preprocess_output(raw_output: &str) -> String {
     let clean = strip_ansi(raw_output);
+    let mut out = String::with_capacity(clean.len());
+    for (idx, line) in clean.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(strip_turbo_prefix(line));
+    }
+    out
+}
+
+pub fn extract_diagnostics(kind: ParserKind, raw_output: &str, exit_code: i32) -> Vec<Diagnostic> {
+    let clean = preprocess_output(raw_output);
     let mut diags = match kind {
+        ParserKind::Auto => parse_auto(&clean),
         ParserKind::Tsc => parse_tsc(&clean),
+        ParserKind::Eslint => parse_eslint(&clean),
+        ParserKind::Vitest => parse_vitest(&clean),
         ParserKind::Cargo => parse_cargo(&clean),
         ParserKind::Go => parse_go(&clean),
         ParserKind::Vite => parse_vite(&clean),
-        ParserKind::Auto | ParserKind::Generic => parse_generic(&clean),
+        ParserKind::Generic => parse_generic(&clean),
     };
 
     if diags.is_empty() && exit_code != 0 {
@@ -101,6 +138,20 @@ fn dedupe_diagnostics(items: Vec<Diagnostic>) -> Vec<Diagnostic> {
     out
 }
 
+fn parse_auto(text: &str) -> Vec<Diagnostic> {
+    let mut out = parse_tsc(text);
+    out.extend(parse_eslint(text));
+    out.extend(parse_vitest(text));
+    if out.is_empty() {
+        out.extend(parse_vite(text));
+    }
+    if out.is_empty() {
+        out.extend(parse_cargo(text));
+        out.extend(parse_go(text));
+    }
+    out
+}
+
 fn parse_tsc(text: &str) -> Vec<Diagnostic> {
     static PAREN_RE: OnceLock<Regex> = OnceLock::new();
     static COLON_RE: OnceLock<Regex> = OnceLock::new();
@@ -126,6 +177,258 @@ fn parse_tsc(text: &str) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+fn is_eslint_file_header(line: &str) -> bool {
+    if line.is_empty()
+        || line.starts_with(char::is_whitespace)
+        || line.starts_with('✖')
+        || line.starts_with('×')
+        || line.starts_with("Oops!")
+        || line.starts_with("ESLint")
+    {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.contains("  ") || trimmed.ends_with(':') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let known_ext = [
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".astro",
+        ".json", ".css", ".scss", ".html", ".md", ".mdx",
+    ];
+    known_ext.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn parse_eslint(text: &str) -> Vec<Diagnostic> {
+    static STYLISH_RE: OnceLock<Regex> = OnceLock::new();
+    static UNIX_RE: OnceLock<Regex> = OnceLock::new();
+    static COMPACT_RE: OnceLock<Regex> = OnceLock::new();
+
+    let stylish_re = STYLISH_RE.get_or_init(|| {
+        Regex::new(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}([a-zA-Z0-9_@/-]+))?\s*$")
+            .unwrap()
+    });
+    let unix_re = UNIX_RE.get_or_init(|| {
+        Regex::new(r"^(.+?):(\d+):(\d+):\s+(.+?)\s+\[(Error|Warning)(?:/([^\]]+))?\]\s*$").unwrap()
+    });
+    let compact_re = COMPACT_RE.get_or_init(|| {
+        Regex::new(
+            r"^(.+?):\s+line\s+(\d+),\s+col\s+(\d+),\s+(Error|Warning)\s+-\s+(.+?)(?:\s+\(([^)]+)\))?\s*$",
+        )
+        .unwrap()
+    });
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut current_file: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            current_file = None;
+            continue;
+        }
+
+        if let Some(caps) = unix_re.captures(trimmed) {
+            let severity = caps[5].to_ascii_lowercase();
+            let diag = Diagnostic {
+                file: Some(caps[1].replace('\\', "/")),
+                line: caps[2].parse().ok(),
+                column: caps[3].parse().ok(),
+                code: caps
+                    .get(6)
+                    .map(|m| m.as_str().to_string())
+                    .or_else(|| Some(severity.clone())),
+                message: caps[4].trim().to_string(),
+            };
+            if severity == "error" {
+                errors.push(diag);
+            } else {
+                warnings.push(diag);
+            }
+            continue;
+        }
+
+        if let Some(caps) = compact_re.captures(trimmed) {
+            let severity = caps[4].to_ascii_lowercase();
+            let diag = Diagnostic {
+                file: Some(caps[1].replace('\\', "/")),
+                line: caps[2].parse().ok(),
+                column: caps[3].parse().ok(),
+                code: caps
+                    .get(6)
+                    .map(|m| m.as_str().to_string())
+                    .or_else(|| Some(severity.clone())),
+                message: caps[5].trim().to_string(),
+            };
+            if severity == "error" {
+                errors.push(diag);
+            } else {
+                warnings.push(diag);
+            }
+            continue;
+        }
+
+        if let Some(ref file) = current_file
+            && let Some(caps) = stylish_re.captures(raw_line)
+        {
+            let severity = caps[3].to_ascii_lowercase();
+            let diag = Diagnostic {
+                file: Some(file.clone()),
+                line: caps[1].parse().ok(),
+                column: caps[2].parse().ok(),
+                code: caps
+                    .get(5)
+                    .map(|m| m.as_str().to_string())
+                    .or_else(|| Some(severity.clone())),
+                message: caps[4].trim().to_string(),
+            };
+            if severity == "error" {
+                errors.push(diag);
+            } else {
+                warnings.push(diag);
+            }
+            continue;
+        }
+
+        if is_eslint_file_header(raw_line) {
+            current_file = Some(trimmed.replace('\\', "/"));
+        }
+    }
+
+    errors.extend(warnings);
+    errors
+}
+
+fn parse_vitest(text: &str) -> Vec<Diagnostic> {
+    static FAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static ERR_RE: OnceLock<Regex> = OnceLock::new();
+    static ARROW_LOC_RE: OnceLock<Regex> = OnceLock::new();
+    static AT_LOC_RE: OnceLock<Regex> = OnceLock::new();
+    static CROSS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let fail_re = FAIL_RE.get_or_init(|| {
+        Regex::new(r"^\s*FAIL\s+(.+?)\s*$").unwrap()
+    });
+    let err_re = ERR_RE.get_or_init(|| {
+        Regex::new(r"^((?:[A-Za-z]+)?Error|Unhandled\s+\w+|FAIL):\s+(.+)$").unwrap()
+    });
+    let arrow_loc_re = ARROW_LOC_RE.get_or_init(|| {
+        Regex::new(
+            r"^\s*[❯>]\s+(?:.+?\s+)?([^\s()]+?\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)):(\d+):(\d+)\s*$",
+        )
+        .unwrap()
+    });
+    let at_loc_re = AT_LOC_RE.get_or_init(|| {
+        Regex::new(
+            r"^\s*at\s+(?:.+?\s+\()?([^\s()]+?\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)):(\d+):(\d+)\)?\s*$",
+        )
+        .unwrap()
+    });
+    let cross_re = CROSS_RE.get_or_init(|| {
+        Regex::new(r"^\s*[×✕]\s+(.+?)(?:\s+\(\d+\s*m?s\))?\s*$").unwrap()
+    });
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut cross_fallbacks = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+
+        if let Some(caps) = fail_re.captures(lines[i]) {
+            let header = caps[1].trim();
+            let (raw_file, test_path) = if let Some((f, rest)) = header.split_once(" > ") {
+                (f.trim(), Some(rest.trim().to_string()))
+            } else if let Some((f, _)) = header.split_once(" [") {
+                (f.trim(), None)
+            } else {
+                (header, None)
+            };
+
+            let fallback_file = raw_file.replace('\\', "/");
+            let mut err_msg: Option<String> = None;
+            let mut loc_file: Option<String> = None;
+            let mut loc_line: Option<usize> = None;
+            let mut loc_col: Option<usize> = None;
+
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next_trimmed = lines[j].trim();
+                if fail_re.is_match(lines[j])
+                    || next_trimmed.starts_with("Test Files")
+                    || next_trimmed.starts_with("⎯⎯⎯")
+                {
+                    break;
+                }
+
+                if err_msg.is_none()
+                    && let Some(ecaps) = err_re.captures(next_trimmed)
+                {
+                    let kind = ecaps[1].trim();
+                    let detail = ecaps[2]
+                        .split(" // ")
+                        .next()
+                        .unwrap_or(&ecaps[2])
+                        .trim();
+                    err_msg = Some(format!("{}: {}", kind, detail));
+                }
+
+                if loc_file.is_none()
+                    && let Some(lcaps) = arrow_loc_re
+                        .captures(lines[j])
+                        .or_else(|| at_loc_re.captures(lines[j]))
+                {
+                    loc_file = Some(lcaps[1].replace('\\', "/"));
+                    loc_line = lcaps[2].parse().ok();
+                    loc_col = lcaps[3].parse().ok();
+                }
+
+                j += 1;
+            }
+
+            let message = match (test_path, err_msg) {
+                (Some(tp), Some(em)) => format!("{} - {}", tp, em),
+                (Some(tp), None) => format!("FAIL {}", tp),
+                (None, Some(em)) => em,
+                (None, None) => format!("FAIL {}", fallback_file),
+            };
+
+            out.push(Diagnostic {
+                file: loc_file.or(Some(fallback_file)),
+                line: loc_line,
+                column: loc_col,
+                code: Some("vitest".to_string()),
+                message,
+            });
+
+            i = j;
+            continue;
+        }
+
+        if (trimmed.starts_with('×') || trimmed.starts_with('✕'))
+            && let Some(caps) = cross_re.captures(lines[i])
+        {
+            cross_fallbacks.push(Diagnostic {
+                file: None,
+                line: None,
+                column: None,
+                code: Some("vitest".to_string()),
+                message: format!("FAIL {}", caps[1].trim()),
+            });
+        }
+
+        i += 1;
+    }
+
+    if out.is_empty() {
+        cross_fallbacks
+    } else {
+        out
+    }
 }
 
 fn parse_cargo(text: &str) -> Vec<Diagnostic> {

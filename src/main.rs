@@ -8,10 +8,12 @@ use nexenal::commands::{
     all, audit, check, clean, custom, diff, doctor, init, map, replace, tree, trim,
 };
 use nexenal::config::{Config, fetch_online_default_config, load_config, save_config};
+use nexenal::git::{changed_files_since, staged_files};
 use nexenal::manifest::load_project_manifest;
 use nexenal::matcher::FilterMatcher;
 use nexenal::output::OutputMode;
 use nexenal::updater::{open_file, update_nexenal};
+use std::collections::BTreeSet;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
@@ -156,6 +158,8 @@ fn run() -> Result<bool, String> {
         Some(Commands::Audit {
             dir,
             manifest,
+            since,
+            staged,
             max_errors,
             ai,
             json,
@@ -164,7 +168,23 @@ fn run() -> Result<bool, String> {
                 load_project_manifest(Path::new(&dir), manifest.as_deref().map(Path::new))?;
             let ignores = loaded.merged_ignores(&global_cfg);
             let matcher = FilterMatcher::new(&ignores, &[]);
-            let report = audit::run_audit(&loaded.root_dir, &loaded.manifest.audit, &matcher)?;
+            let only_files: Option<BTreeSet<String>> = if let Some(ref git_ref) = since {
+                Some(
+                    changed_files_since(&loaded.root_dir, git_ref)?
+                        .into_iter()
+                        .collect(),
+                )
+            } else if staged {
+                Some(staged_files(&loaded.root_dir)?.into_iter().collect())
+            } else {
+                None
+            };
+            let report = audit::run_audit_filtered(
+                &loaded.root_dir,
+                &loaded.manifest.audit,
+                &matcher,
+                only_files.as_ref(),
+            )?;
             audit::print_audit_report(&report, OutputMode::from_flags(ai, json), max_errors);
             Ok(report.ok)
         }
@@ -174,6 +194,7 @@ fn run() -> Result<bool, String> {
             max_depth,
             max_entries,
             symbols,
+            no_stats,
             output,
             ignore,
             clipboard,
@@ -188,6 +209,7 @@ fn run() -> Result<bool, String> {
                     max_depth,
                     max_entries,
                     symbols,
+                    no_stats,
                     output,
                     clipboard,
                     ignore,

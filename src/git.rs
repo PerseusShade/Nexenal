@@ -65,6 +65,30 @@ pub fn changed_files_since(dir: &Path, git_ref: &str) -> Result<Vec<String>, Str
     Ok(files.into_iter().collect())
 }
 
+pub fn staged_files(dir: &Path) -> Result<Vec<String>, String> {
+    let prefix = git_prefix(dir)?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--cached", "--name-only", "--diff-filter=ACMR", "--", "."])
+        .output()
+        .map_err(|e| format!("Failed to run git diff --cached: {}", e))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("git diff --cached failed: {}", stderr));
+    }
+
+    let mut files = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rel) = strip_git_prefix(line, &prefix) {
+            files.insert(rel);
+        }
+    }
+
+    Ok(files.into_iter().collect())
+}
+
 pub fn strip_git_prefix(raw_path: &str, prefix: &str) -> Option<String> {
     let norm = raw_path.trim().trim_matches('"').replace('\\', "/");
     if norm.is_empty() {

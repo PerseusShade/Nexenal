@@ -1,5 +1,5 @@
 use crate::manifest::TaskDef;
-use crate::matcher::{FilterMatcher, expand_globs};
+use crate::matcher::{FilterMatcher, expand_globs, expand_globs_with_gitignore};
 use crate::output::normalize_rel_path;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -210,10 +210,15 @@ fn verify_outputs_exist(root: &Path, outputs: &[String], matcher: &FilterMatcher
             }
         } else {
             let empty_matcher = FilterMatcher::new(&[], &[]);
-            let found_unfiltered =
-                expand_globs(root, &[trimmed.to_string()], &[], &empty_matcher)
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
+            let found_unfiltered = expand_globs_with_gitignore(
+                root,
+                &[trimmed.to_string()],
+                &[],
+                &empty_matcher,
+                false,
+            )
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
             let found_filtered = expand_globs(root, &[trimmed.to_string()], &[], matcher)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);

@@ -5,7 +5,7 @@ pub use comments::scan_comments_in_source;
 
 use crate::manifest::AuditConfig;
 use crate::matcher::FilterMatcher;
-use crate::output::{Diagnostic, OutputMode, format_duration};
+use crate::output::{Diagnostic, OutputMode, format_duration, normalize_rel_path};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -28,6 +28,15 @@ pub fn run_audit(
     cfg: &AuditConfig,
     matcher: &FilterMatcher,
 ) -> Result<AuditReport, String> {
+    run_audit_filtered(root, cfg, matcher, None)
+}
+
+pub fn run_audit_filtered(
+    root: &Path,
+    cfg: &AuditConfig,
+    matcher: &FilterMatcher,
+    only_rel_files: Option<&BTreeSet<String>>,
+) -> Result<AuditReport, String> {
     let start = Instant::now();
     let mut violations = Vec::new();
     let mut scanned_files: BTreeSet<PathBuf> = BTreeSet::new();
@@ -37,33 +46,33 @@ pub fn run_audit(
         && nc.enabled
     {
         rules_checked += 1;
-        let (files, mut diags) = comments::check_no_comments(root, nc, matcher)?;
+        let (files, mut diags) = comments::check_no_comments(root, nc, matcher, only_rel_files)?;
         scanned_files.extend(files);
         violations.append(&mut diags);
     }
 
     for rule in &cfg.forbid {
         rules_checked += 1;
-        let (files, mut diags) = rules::check_forbid(root, rule, matcher)?;
+        let (files, mut diags) = rules::check_forbid(root, rule, matcher, only_rel_files)?;
         scanned_files.extend(files);
         violations.append(&mut diags);
     }
 
     for rule in &cfg.json_parity {
         rules_checked += 1;
-        let (files, mut diags) = rules::check_json_parity(root, rule, matcher)?;
+        let (files, mut diags) = rules::check_json_parity(root, rule, matcher, only_rel_files)?;
         scanned_files.extend(files);
         violations.append(&mut diags);
     }
 
     for rule in &cfg.indent {
         rules_checked += 1;
-        let (files, mut diags) = rules::check_indent(root, rule, matcher)?;
+        let (files, mut diags) = rules::check_indent(root, rule, matcher, only_rel_files)?;
         scanned_files.extend(files);
         violations.append(&mut diags);
     }
 
-    if !cfg.require_files.is_empty() {
+    if only_rel_files.is_none() && !cfg.require_files.is_empty() {
         rules_checked += cfg.require_files.len();
         for req in &cfg.require_files {
             let target = root.join(req);
@@ -81,7 +90,7 @@ pub fn run_audit(
 
     for rule in &cfg.max_file_lines {
         rules_checked += 1;
-        let (files, mut diags) = rules::check_max_lines(root, rule, matcher)?;
+        let (files, mut diags) = rules::check_max_lines(root, rule, matcher, only_rel_files)?;
         scanned_files.extend(files);
         violations.append(&mut diags);
     }
@@ -166,6 +175,23 @@ pub fn print_audit_report(report: &AuditReport, mode: OutputMode, max_errors: us
             }
         }
     }
+}
+
+pub(crate) fn filter_by_rel_set(
+    root: &Path,
+    files: Vec<PathBuf>,
+    only_rel_files: Option<&BTreeSet<String>>,
+) -> Vec<PathBuf> {
+    let Some(allowed) = only_rel_files else {
+        return files;
+    };
+    files
+        .into_iter()
+        .filter(|path| {
+            let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
+            allowed.contains(&rel)
+        })
+        .collect()
 }
 
 pub(crate) fn read_text_file(path: &Path) -> Option<String> {

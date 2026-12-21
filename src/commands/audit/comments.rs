@@ -1,14 +1,16 @@
-use crate::commands::audit::read_text_file;
+use crate::commands::audit::{filter_by_rel_set, read_text_file};
 use crate::manifest::NoCommentsConfig;
 use crate::matcher::{FilterMatcher, expand_globs};
 use crate::output::{Diagnostic, normalize_rel_path};
 use rayon::prelude::*;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn check_no_comments(
     root: &Path,
     cfg: &NoCommentsConfig,
     matcher: &FilterMatcher,
+    only_rel_files: Option<&BTreeSet<String>>,
 ) -> Result<(Vec<PathBuf>, Vec<Diagnostic>), String> {
     let default_includes: Vec<String> = if cfg.include.is_empty() {
         vec![
@@ -23,7 +25,11 @@ pub(crate) fn check_no_comments(
         cfg.include.clone()
     };
 
-    let files = expand_globs(root, &default_includes, &cfg.exclude, matcher)?;
+    let files = filter_by_rel_set(
+        root,
+        expand_globs(root, &default_includes, &cfg.exclude, matcher)?,
+        only_rel_files,
+    );
 
     let violations: Vec<Diagnostic> = files
         .par_iter()
@@ -50,6 +56,7 @@ enum CommentSyntax {
         rust_lifetimes: bool,
         backtick_strings: bool,
         js_regex: bool,
+        single_line_quotes: bool,
     },
     Css {
         line_comments: bool,
@@ -67,22 +74,26 @@ fn syntax_for_ext(ext: &str) -> Option<CommentSyntax> {
             rust_lifetimes: true,
             backtick_strings: false,
             js_regex: false,
+            single_line_quotes: false,
         }),
         "go" => Some(CommentSyntax::CStyle {
             rust_lifetimes: false,
             backtick_strings: true,
             js_regex: false,
+            single_line_quotes: true,
         }),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(CommentSyntax::CStyle {
             rust_lifetimes: false,
             backtick_strings: true,
             js_regex: true,
+            single_line_quotes: true,
         }),
         "c" | "h" | "cpp" | "cc" | "hpp" | "java" | "kt" | "swift" | "cs" => {
             Some(CommentSyntax::CStyle {
                 rust_lifetimes: false,
                 backtick_strings: false,
                 js_regex: false,
+                single_line_quotes: false,
             })
         }
         "css" => Some(CommentSyntax::Css {
@@ -110,6 +121,15 @@ fn is_allowed_comment(snippet: &str, allow_prefixes: &[String]) -> bool {
     allow_prefixes.iter().any(|p| trimmed.starts_with(p))
 }
 
+#[derive(Clone, Copy)]
+struct CStyleOptions {
+    rust_lifetimes: bool,
+    backtick_strings: bool,
+    allow_line_slash: bool,
+    js_regex: bool,
+    single_line_quotes: bool,
+}
+
 pub fn scan_comments_in_source(
     rel_path: &str,
     ext: &str,
@@ -125,22 +145,29 @@ pub fn scan_comments_in_source(
             rust_lifetimes,
             backtick_strings,
             js_regex,
+            single_line_quotes,
         } => scan_c_style(
             rel_path,
             content,
-            rust_lifetimes,
-            backtick_strings,
-            true,
-            js_regex,
+            CStyleOptions {
+                rust_lifetimes,
+                backtick_strings,
+                allow_line_slash: true,
+                js_regex,
+                single_line_quotes,
+            },
             allow_prefixes,
         ),
         CommentSyntax::Css { line_comments } => scan_c_style(
             rel_path,
             content,
-            false,
-            false,
-            line_comments,
-            false,
+            CStyleOptions {
+                rust_lifetimes: false,
+                backtick_strings: false,
+                allow_line_slash: line_comments,
+                js_regex: false,
+                single_line_quotes: false,
+            },
             allow_prefixes,
         ),
         CommentSyntax::Html => scan_html_comments(rel_path, content, allow_prefixes),
@@ -154,10 +181,7 @@ pub fn scan_comments_in_source(
 fn scan_c_style(
     rel_path: &str,
     content: &str,
-    rust_lifetimes: bool,
-    backtick_strings: bool,
-    allow_line_slash: bool,
-    js_regex: bool,
+    opts: CStyleOptions,
     allow_prefixes: &[String],
 ) -> Vec<Diagnostic> {
     let bytes = content.as_bytes();
@@ -176,7 +200,7 @@ fn scan_c_style(
             continue;
         }
 
-        if rust_lifetimes
+        if opts.rust_lifetimes
             && (b == b'r' || b == b'b')
             && let Some(end_idx) = try_skip_rust_raw_string(bytes, i, &mut line)
         {
@@ -186,13 +210,13 @@ fn scan_c_style(
         }
 
         if b == b'"' {
-            i = skip_quoted(bytes, i + 1, b'"', true, &mut line);
+            i = skip_quoted(bytes, i + 1, b'"', true, !opts.single_line_quotes, &mut line);
             last_non_ws = Some(b'"');
             continue;
         }
 
         if b == b'\'' {
-            if rust_lifetimes {
+            if opts.rust_lifetimes {
                 if let Some(end_idx) = try_skip_rust_char_literal(bytes, i) {
                     i = end_idx;
                     last_non_ws = Some(b'\'');
@@ -202,19 +226,19 @@ fn scan_c_style(
                 i += 1;
                 continue;
             } else {
-                i = skip_quoted(bytes, i + 1, b'\'', true, &mut line);
+                i = skip_quoted(bytes, i + 1, b'\'', true, !opts.single_line_quotes, &mut line);
                 last_non_ws = Some(b'\'');
                 continue;
             }
         }
 
-        if backtick_strings && b == b'`' {
-            i = skip_quoted(bytes, i + 1, b'`', !rust_lifetimes, &mut line);
+        if opts.backtick_strings && b == b'`' {
+            i = skip_quoted(bytes, i + 1, b'`', !opts.rust_lifetimes, true, &mut line);
             last_non_ws = Some(b'`');
             continue;
         }
 
-        if js_regex
+        if opts.js_regex
             && b == b'/'
             && i + 1 < len
             && bytes[i + 1] != b'/'
@@ -230,7 +254,7 @@ fn scan_c_style(
             continue;
         }
 
-        if allow_line_slash && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        if opts.allow_line_slash && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             let start = i;
             let comment_line = line;
             i += 2;
@@ -399,20 +423,29 @@ fn skip_quoted(
     mut i: usize,
     quote: u8,
     supports_escape: bool,
+    allow_multiline: bool,
     line: &mut usize,
 ) -> usize {
     let len = bytes.len();
     while i < len {
         let b = bytes[i];
-        if b == b'\n' {
-            *line += 1;
-        }
         if supports_escape && b == b'\\' && i + 1 < len {
+            if bytes[i + 1] == b'\r' && i + 2 < len && bytes[i + 2] == b'\n' {
+                *line += 1;
+                i += 3;
+                continue;
+            }
             if bytes[i + 1] == b'\n' {
                 *line += 1;
             }
             i += 2;
             continue;
+        }
+        if b == b'\n' {
+            if !allow_multiline {
+                return i;
+            }
+            *line += 1;
         }
         if b == quote {
             return i + 1;
@@ -513,11 +546,11 @@ fn scan_hash_comments(
             continue;
         }
         if b == b'"' {
-            i = skip_quoted(bytes, i + 1, b'"', true, &mut line);
+            i = skip_quoted(bytes, i + 1, b'"', true, true, &mut line);
             continue;
         }
         if b == b'\'' {
-            i = skip_quoted(bytes, i + 1, b'\'', true, &mut line);
+            i = skip_quoted(bytes, i + 1, b'\'', true, true, &mut line);
             continue;
         }
         if b == b'#' {
@@ -582,7 +615,7 @@ fn scan_sql_comments(
             continue;
         }
         if b == b'"' {
-            i = skip_quoted(bytes, i + 1, b'"', false, &mut line);
+            i = skip_quoted(bytes, i + 1, b'"', false, true, &mut line);
             continue;
         }
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
