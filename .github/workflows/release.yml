@@ -11,7 +11,7 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
 
             - name: Install Linux Clipboard Dev Libraries
               run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
@@ -32,7 +32,7 @@ jobs:
         runs-on: windows-latest
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
 
             - name: Install Rust
               uses: dtolnay/rust-toolchain@stable
@@ -48,7 +48,7 @@ jobs:
                   Compress-Archive -Path target/release/nexenal.exe -DestinationPath nexenal-x86_64-pc-windows-msvc.zip
 
             - name: Upload Windows Artifacts
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@v7
               with:
                   name: windows-artifacts
                   path: |
@@ -67,7 +67,7 @@ jobs:
         runs-on: ${{ matrix.os }}
         steps:
             - name: Checkout repository
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
 
             - name: Install Linux Clipboard Dev Libraries
               if: runner.os == 'Linux'
@@ -84,7 +84,7 @@ jobs:
                   tar -czf nexenal-${{ matrix.target }}.tar.gz -C target/release nexenal
 
             - name: Upload Unix Artifact
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@v7
               with:
                   name: unix-${{ matrix.target }}
                   path: nexenal-${{ matrix.target }}.tar.gz
@@ -97,13 +97,13 @@ jobs:
             contents: write
         steps:
             - name: Download All Artifacts
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@v8
               with:
                   path: release-assets
                   merge-multiple: true
 
             - name: Create GitHub Release
-              uses: softprops/action-gh-release@v2
+              uses: softprops/action-gh-release@v3
               with:
                   files: release-assets/*
                   generate_release_notes: true
