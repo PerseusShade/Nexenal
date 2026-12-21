@@ -1,0 +1,45 @@
+ignore = ["*.bat", "LICENSE.md"]
+
+[project]
+name = "Nexenal"
+description = "Fast polyglot task runner, BLAKE3 content cache, static auditor, and AI-first developer CLI"
+
+[toolchain]
+rustc = ">=1.85"
+cargo = ">=1.85"
+
+[audit.no_comments]
+enabled = true
+include = ["src/**/*.rs", "tests/**/*.rs"]
+
+[[audit.indent]]
+id = "rust-4-spaces"
+include = ["src/**/*.rs", "tests/**/*.rs"]
+style = "spaces"
+size = 4
+
+[tasks.purge]
+builtin = "purge"
+description = "Clean typographic characters and trailing whitespace"
+
+[tasks.audit]
+builtin = "audit"
+depends_on = ["purge"]
+inputs = ["src/**/*.rs", "tests/**/*.rs", "nexenal.toml"]
+description = "Verify zero comments and 4-space indentation"
+
+[tasks.doctor]
+builtin = "doctor"
+description = "Verify Rust toolchain constraints"
+
+[tasks.clippy]
+cmd = "cargo clippy --all-targets -- -D warnings"
+inputs = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]
+depends_on = ["audit"]
+parser = "cargo"
+
+[tasks.test]
+cmd = "cargo test"
+inputs = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "assets/**"]
+depends_on = ["audit"]
+parser = "cargo"

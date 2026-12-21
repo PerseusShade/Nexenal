@@ -1,6 +1,12 @@
 pub mod all;
+pub mod audit;
+pub mod check;
 pub mod clean;
 pub mod custom;
+pub mod diff;
+pub mod doctor;
+pub mod init;
+pub mod map;
 pub mod replace;
 pub mod tree;
 pub mod trim;

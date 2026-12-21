@@ -2,6 +2,7 @@
     "global": {
         "ignore": [
             ".git/",
+            ".nexenal/",
             "node_modules/",
             "target/",
             "dist/",
@@ -43,7 +44,6 @@
             "yarn.lock",
             "pnpm-lock.yaml",
             "Cargo.lock",
-            "Cargo.toml",
             "config.json",
             ".env*",
             "*.exe",
@@ -126,7 +126,7 @@
     },
     "custom_commands": {
         "purge": {
-            "description": "Nettoyage silencieux des caractères spéciaux et des espaces de fin",
+            "description": "Silent cleanup of typographic special characters and trailing whitespace",
             "steps": [
                 "replace -s weird-chars -q",
                 "trim -q"

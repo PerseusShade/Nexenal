@@ -1,0 +1,375 @@
+use crate::output::{Diagnostic, strip_ansi};
+use regex::Regex;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParserKind {
+    Auto,
+    Tsc,
+    Vite,
+    Cargo,
+    Go,
+    Generic,
+}
+
+impl ParserKind {
+    pub fn from_str_or_cmd(declared: Option<&str>, cmd: Option<&str>) -> Self {
+        if let Some(raw) = declared {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "tsc" | "typescript" => return Self::Tsc,
+                "vite" | "pnpm" | "npm" | "eslint" => return Self::Vite,
+                "cargo" | "rust" | "rustc" | "clippy" => return Self::Cargo,
+                "go" | "golang" => return Self::Go,
+                "generic" => return Self::Generic,
+                _ => {}
+            }
+        }
+
+        if let Some(c) = cmd {
+            let lower = c.to_ascii_lowercase();
+            if lower.contains("tsc") {
+                return Self::Tsc;
+            }
+            if lower.contains("cargo") || lower.contains("rustc") {
+                return Self::Cargo;
+            }
+            if lower.starts_with("go ") || lower.contains(" go ") || lower.contains("&& go ") {
+                return Self::Go;
+            }
+            if lower.contains("vite")
+                || lower.contains("pnpm")
+                || lower.contains("npm")
+                || lower.contains("eslint")
+            {
+                return Self::Vite;
+            }
+        }
+
+        Self::Generic
+    }
+}
+
+pub fn extract_diagnostics(kind: ParserKind, raw_output: &str, exit_code: i32) -> Vec<Diagnostic> {
+    let clean = strip_ansi(raw_output);
+    let mut diags = match kind {
+        ParserKind::Tsc => parse_tsc(&clean),
+        ParserKind::Cargo => parse_cargo(&clean),
+        ParserKind::Go => parse_go(&clean),
+        ParserKind::Vite => parse_vite(&clean),
+        ParserKind::Auto | ParserKind::Generic => parse_generic(&clean),
+    };
+
+    if diags.is_empty() && exit_code != 0 {
+        diags = parse_generic(&clean);
+    }
+
+    if diags.is_empty() && exit_code != 0 {
+        let tail: Vec<Diagnostic> = clean
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(Diagnostic::message_only)
+            .collect();
+        if tail.is_empty() {
+            diags.push(Diagnostic::message_only(format!(
+                "Command exited with status {}",
+                exit_code
+            )));
+        } else {
+            diags = tail;
+        }
+    }
+
+    dedupe_diagnostics(diags)
+}
+
+fn dedupe_diagnostics(items: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for d in items {
+        let key = d.format_compact();
+        if seen.insert(key) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn parse_tsc(text: &str) -> Vec<Diagnostic> {
+    static PAREN_RE: OnceLock<Regex> = OnceLock::new();
+    static COLON_RE: OnceLock<Regex> = OnceLock::new();
+
+    let paren_re = PAREN_RE.get_or_init(|| {
+        Regex::new(r"^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$").unwrap()
+    });
+    let colon_re = COLON_RE.get_or_init(|| {
+        Regex::new(r"^(.+?):(\d+):(\d+)\s+-\s+(error|warning)\s+(TS\d+):\s+(.+)$").unwrap()
+    });
+
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(caps) = paren_re.captures(line).or_else(|| colon_re.captures(line)) {
+            out.push(Diagnostic {
+                file: Some(caps[1].replace('\\', "/")),
+                line: caps[2].parse().ok(),
+                column: caps[3].parse().ok(),
+                code: Some(caps[5].to_string()),
+                message: caps[6].trim().to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn parse_cargo(text: &str) -> Vec<Diagnostic> {
+    static ERR_RE: OnceLock<Regex> = OnceLock::new();
+    static LOC_RE: OnceLock<Regex> = OnceLock::new();
+    static TEST_FAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static PANIC_LOC_RE: OnceLock<Regex> = OnceLock::new();
+
+    let err_re = ERR_RE.get_or_init(|| {
+        Regex::new(r"^error(?:\[([A-Z]\d+)\])?:\s+(.+)$").unwrap()
+    });
+    let loc_re = LOC_RE.get_or_init(|| {
+        Regex::new(r"^\s*-->\s+(.+?):(\d+):(\d+)\s*$").unwrap()
+    });
+    let test_fail_re = TEST_FAIL_RE.get_or_init(|| {
+        Regex::new(r"^test\s+(\S+)\s+\.\.\.\s+FAILED$").unwrap()
+    });
+    let panic_loc_re = PANIC_LOC_RE.get_or_init(|| {
+        Regex::new(r"^thread\s+'([^']+)'\s+panicked\s+at\s+(.+?):(\d+):(\d+):?$").unwrap()
+    });
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+
+        if let Some(caps) = err_re.captures(trimmed) {
+            let msg = caps[2].trim().to_string();
+            if msg.starts_with("aborting due to")
+                || msg.starts_with("could not compile")
+                || msg.starts_with("test failed, to rerun")
+            {
+                i += 1;
+                continue;
+            }
+            let code = caps.get(1).map(|m| m.as_str().to_string());
+            let mut file = None;
+            let mut line = None;
+            let mut column = None;
+
+            for next in lines.iter().skip(i + 1).take(3) {
+                if let Some(loc) = loc_re.captures(next) {
+                    file = Some(loc[1].replace('\\', "/"));
+                    line = loc[2].parse().ok();
+                    column = loc[3].parse().ok();
+                    break;
+                }
+            }
+
+            out.push(Diagnostic {
+                file,
+                line,
+                column,
+                code,
+                message: msg,
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(caps) = panic_loc_re.captures(trimmed) {
+            let detail = lines
+                .get(i + 1)
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with("note:"))
+                .unwrap_or("assertion failed");
+            out.push(Diagnostic {
+                file: Some(caps[2].replace('\\', "/")),
+                line: caps[3].parse().ok(),
+                column: caps[4].parse().ok(),
+                code: Some(format!("panic:{}", &caps[1])),
+                message: detail.to_string(),
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(caps) = test_fail_re.captures(trimmed) {
+            out.push(Diagnostic {
+                file: None,
+                line: None,
+                column: None,
+                code: Some("test-failed".to_string()),
+                message: format!("test {} FAILED", &caps[1]),
+            });
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn parse_go(text: &str) -> Vec<Diagnostic> {
+    static COMP_RE: OnceLock<Regex> = OnceLock::new();
+    static TEST_FILE_RE: OnceLock<Regex> = OnceLock::new();
+    static FAIL_NAME_RE: OnceLock<Regex> = OnceLock::new();
+
+    let comp_re = COMP_RE.get_or_init(|| {
+        Regex::new(r"^(\.?/?[^\s:]+\.go):(\d+)(?::(\d+))?:\s+(.+)$").unwrap()
+    });
+    let test_file_re = TEST_FILE_RE.get_or_init(|| {
+        Regex::new(r"^\s*([^\s:]+\.go):(\d+):\s+(.+)$").unwrap()
+    });
+    let fail_name_re = FAIL_NAME_RE.get_or_init(|| {
+        Regex::new(r"^---\s+FAIL:\s+(\S+)\s+\(([^)]+)\)$").unwrap()
+    });
+
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("ok\t")
+            || trimmed.starts_with("?   \t")
+            || trimmed.starts_with("=== RUN")
+            || trimmed.starts_with("--- PASS")
+        {
+            continue;
+        }
+
+        if let Some(caps) = comp_re.captures(trimmed) {
+            out.push(Diagnostic {
+                file: Some(caps[1].replace('\\', "/")),
+                line: caps[2].parse().ok(),
+                column: caps.get(3).and_then(|m| m.as_str().parse().ok()),
+                code: None,
+                message: caps[4].trim().to_string(),
+            });
+        } else if let Some(caps) = test_file_re.captures(raw_line) {
+            out.push(Diagnostic {
+                file: Some(caps[1].replace('\\', "/")),
+                line: caps[2].parse().ok(),
+                column: None,
+                code: Some("go-test".to_string()),
+                message: caps[3].trim().to_string(),
+            });
+        } else if let Some(caps) = fail_name_re.captures(trimmed) {
+            out.push(Diagnostic {
+                file: None,
+                line: None,
+                column: None,
+                code: Some("go-fail".to_string()),
+                message: format!("FAIL {} ({})", &caps[1], &caps[2]),
+            });
+        }
+    }
+    out
+}
+
+fn parse_vite(text: &str) -> Vec<Diagnostic> {
+    let mut out = parse_tsc(text);
+
+    static FILE_LOC_RE: OnceLock<Regex> = OnceLock::new();
+    let file_loc_re = FILE_LOC_RE.get_or_init(|| {
+        Regex::new(r"^([^\s:]+\.(?:ts|tsx|js|jsx|mjs|cjs|css|html|json)):(\d+):(\d+):?\s*(.*)$")
+            .unwrap()
+    });
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("dist/")
+            || line.starts_with("vite v")
+            || line.starts_with("transforming")
+            || line.starts_with("rendering chunks")
+            || line.starts_with("computing gzip")
+            || line.starts_with("✓")
+        {
+            continue;
+        }
+
+        if let Some(caps) = file_loc_re.captures(line) {
+            let msg = caps[4].trim();
+            if !msg.is_empty() {
+                out.push(Diagnostic {
+                    file: Some(caps[1].replace('\\', "/")),
+                    line: caps[2].parse().ok(),
+                    column: caps[3].parse().ok(),
+                    code: None,
+                    message: msg.to_string(),
+                });
+                continue;
+            }
+        }
+
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error during build")
+            || lower.starts_with("error:")
+            || lower.starts_with("x [error]")
+            || lower.starts_with("✘ [error]")
+            || lower.contains("err_pnpm_")
+            || lower.contains("failed to resolve import")
+        {
+            out.push(Diagnostic::message_only(line));
+        }
+    }
+
+    out
+}
+
+fn parse_generic(text: &str) -> Vec<Diagnostic> {
+    static FILE_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    let file_line_re = FILE_LINE_RE.get_or_init(|| {
+        Regex::new(r"^([^\s:]+\.[a-zA-Z0-9]{1,6}):(\d+)(?::(\d+))?:\s+(.+)$").unwrap()
+    });
+
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("compiling ")
+            || lower.starts_with("checking ")
+            || lower.starts_with("finished ")
+            || lower.starts_with("running ")
+            || lower.starts_with("downloading ")
+        {
+            continue;
+        }
+
+        if let Some(caps) = file_line_re.captures(line) {
+            out.push(Diagnostic {
+                file: Some(caps[1].replace('\\', "/")),
+                line: caps[2].parse().ok(),
+                column: caps.get(3).and_then(|m| m.as_str().parse().ok()),
+                code: None,
+                message: caps[4].trim().to_string(),
+            });
+            continue;
+        }
+
+        if lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("fatal")
+            || lower.contains("panic")
+            || lower.contains("exception")
+        {
+            out.push(Diagnostic::message_only(line));
+        }
+    }
+
+    out
+}

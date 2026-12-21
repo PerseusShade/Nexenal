@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ pub struct Config {
     #[serde(default)]
     pub replace: ReplaceConfig,
     #[serde(default)]
-    pub custom_commands: HashMap<String, CustomCommand>,
+    pub custom_commands: BTreeMap<String, CustomCommand>,
 }
 
 impl Default for Config {
@@ -32,7 +32,7 @@ impl Default for Config {
                     default_output: "merged_code.txt".to_string(),
                 },
                 replace: ReplaceConfig::default(),
-                custom_commands: HashMap::new(),
+                custom_commands: BTreeMap::new(),
             }
         })
     }
@@ -59,9 +59,9 @@ pub struct AllConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ReplaceConfig {
     #[serde(default)]
-    pub rules: HashMap<String, ReplaceRule>,
+    pub rules: BTreeMap<String, ReplaceRule>,
     #[serde(default)]
-    pub rulesets: HashMap<String, ReplaceRuleSet>,
+    pub rulesets: BTreeMap<String, ReplaceRuleSet>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -74,7 +74,11 @@ pub struct ReplaceRule {
 
 impl ReplaceRule {
     pub fn new(find: String, replace: String, literal: bool) -> Self {
-        Self { find, replace, literal }
+        Self {
+            find,
+            replace,
+            literal,
+        }
     }
 }
 
@@ -111,10 +115,10 @@ pub fn load_config() -> Config {
         return Config::default();
     }
 
-    if let Ok(content) = fs::read_to_string(&config_file) {
-        if let Ok(config) = serde_json::from_str::<Config>(&content) {
-            return config;
-        }
+    if let Ok(content) = fs::read_to_string(&config_file)
+        && let Ok(config) = serde_json::from_str::<Config>(&content)
+    {
+        return config;
     }
     Config::default()
 }

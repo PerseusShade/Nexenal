@@ -4,13 +4,32 @@ on:
     push:
         tags:
             - 'v*'
+    workflow_dispatch:
 
 jobs:
-    build-installer:
-        runs-on: windows-latest
-        permissions:
-            contents: write
+    test:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v4
 
+            - name: Install Linux Clipboard Dev Libraries
+              run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+            - name: Install Rust
+              uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: clippy
+
+            - name: Run Clippy
+              run: cargo clippy --all-targets -- -D warnings
+
+            - name: Run Test Suite
+              run: cargo test
+
+    build-windows:
+        needs: test
+        runs-on: windows-latest
         steps:
             - name: Checkout repository
               uses: actions/checkout@v4
@@ -18,24 +37,73 @@ jobs:
             - name: Install Rust
               uses: dtolnay/rust-toolchain@stable
 
-            - name: Build Rust binary
+            - name: Build Windows Release
               run: cargo build --release
 
             - name: Compile Inno Setup Installer
               run: iscc scripts\nexenal.iss
 
-            - name: Prepare auto-update binary
+            - name: Archive Windows Binary
               run: |
-                  cd target/release
-                  Compress-Archive -Path nexenal.exe -DestinationPath nexenal-x86_64-pc-windows-msvc.zip
+                  Compress-Archive -Path target/release/nexenal.exe -DestinationPath nexenal-x86_64-pc-windows-msvc.zip
 
-            - name: Verify Output Directory
-              run: dir Output\
+            - name: Upload Windows Artifacts
+              uses: actions/upload-artifact@v4
+              with:
+                  name: windows-artifacts
+                  path: |
+                      Output/*.exe
+                      nexenal-x86_64-pc-windows-msvc.zip
+
+    build-unix:
+        needs: test
+        strategy:
+            matrix:
+                include:
+                    - os: ubuntu-latest
+                      target: x86_64-unknown-linux-gnu
+                    - os: macos-latest
+                      target: aarch64-apple-darwin
+        runs-on: ${{ matrix.os }}
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v4
+
+            - name: Install Linux Clipboard Dev Libraries
+              if: runner.os == 'Linux'
+              run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+            - name: Install Rust
+              uses: dtolnay/rust-toolchain@stable
+
+            - name: Build Unix Release
+              run: cargo build --release
+
+            - name: Archive Binary
+              run: |
+                  tar -czf nexenal-${{ matrix.target }}.tar.gz -C target/release nexenal
+
+            - name: Upload Unix Artifact
+              uses: actions/upload-artifact@v4
+              with:
+                  name: unix-${{ matrix.target }}
+                  path: nexenal-${{ matrix.target }}.tar.gz
+
+    release:
+        if: startsWith(github.ref, 'refs/tags/v')
+        needs: [build-windows, build-unix]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - name: Download All Artifacts
+              uses: actions/download-artifact@v4
+              with:
+                  path: release-assets
+                  merge-multiple: true
 
             - name: Create GitHub Release
               uses: softprops/action-gh-release@v2
               with:
-                  files: |
-                      Output/*.exe
-                      target/release/nexenal-x86_64-pc-windows-msvc.zip
+                  files: release-assets/*
                   generate_release_notes: true

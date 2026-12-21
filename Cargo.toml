@@ -1,13 +1,33 @@
 [package]
-name = "Nexenal"
-version = "1.1.1"
+name = "nexenal"
+version = "2.0.0"
 edition = "2024"
+description = "Fast polyglot task runner, content-addressed cache, static auditor, and AI-first developer CLI"
+license = "MIT"
+repository = "https://github.com/PerseusShade/Nexenal"
+
+[[bin]]
+name = "nexenal"
+path = "src/main.rs"
 
 [dependencies]
+blake3 = "1.5"
 clap = { version = "4.6.0", features = ["derive"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-self_update = { version = "0.41.0", features = ["archive-zip", "compression-zip-deflate", "rustls"] }
 cli-clipboard = "0.4"
 globset = "0.4"
-reqwest = { version = "0.12", features = ["blocking", "json"] }
+rayon = "1.10"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+self_update = { version = "0.41.0", features = ["archive-tar", "archive-zip", "compression-flate2", "compression-zip-deflate", "rustls"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+toml = "0.8"
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

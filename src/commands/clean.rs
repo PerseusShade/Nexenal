@@ -1,9 +1,11 @@
+use crate::cache::TaskCache;
 use crate::config::Config;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-pub fn execute(target: String, config: &Config) -> io::Result<()> {
+pub fn execute(target: String, dir: &str, config: &Config) -> io::Result<()> {
+    let root = Path::new(dir);
     let mut cleaned_any = false;
 
     if target == "tree" || target == "*" {
@@ -13,10 +15,13 @@ pub fn execute(target: String, config: &Config) -> io::Result<()> {
             "tree.txt".to_string(),
         ];
         for t in targets {
-            let path = Path::new(&t);
+            if t.is_empty() {
+                continue;
+            }
+            let path = root.join(&t);
             if path.exists() {
-                fs::remove_file(path)?;
-                println!("Cleaned: Removed '{}'", t);
+                fs::remove_file(&path)?;
+                println!("Cleaned: Removed '{}'", path.display());
                 cleaned_any = true;
             }
         }
@@ -28,11 +33,27 @@ pub fn execute(target: String, config: &Config) -> io::Result<()> {
             "merged_code.txt".to_string(),
         ];
         for t in targets {
-            let path = Path::new(&t);
+            if t.is_empty() {
+                continue;
+            }
+            let path = root.join(&t);
             if path.exists() {
-                fs::remove_file(path)?;
-                println!("Cleaned: Removed '{}'", t);
+                fs::remove_file(&path)?;
+                println!("Cleaned: Removed '{}'", path.display());
                 cleaned_any = true;
+            }
+        }
+    }
+
+    if target == "cache" || target == "*" {
+        match TaskCache::clear(root) {
+            Ok(true) => {
+                println!("Cleaned: Removed '.nexenal/cache.json'");
+                cleaned_any = true;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(io::Error::other(e));
             }
         }
     }
