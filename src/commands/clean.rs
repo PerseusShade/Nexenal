@@ -1,5 +1,6 @@
 use crate::cache::TaskCache;
 use crate::config::Config;
+use crate::logs;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -56,6 +57,11 @@ pub fn execute(target: String, dir: &str, config: &Config) -> io::Result<()> {
                 return Err(io::Error::other(e));
             }
         }
+    }
+
+    if (target == "logs" || target == "*") && logs::clear(root).map_err(io::Error::other)? {
+        println!("Cleaned: Removed '.nexenal/logs'");
+        cleaned_any = true;
     }
 
     if !cleaned_any {

@@ -1,7 +1,7 @@
 use nexenal::cache::TaskCache;
 use nexenal::commands::audit::{run_audit, scan_comments_in_source};
 use nexenal::commands::check::{self, CheckOptions, TaskStatus};
-use nexenal::commands::diff::{build_diff_report, compact_unified_diff};
+use nexenal::commands::diff::{DiffOptions, build_diff_report, compact_unified_diff};
 use nexenal::commands::doctor::{SemVer, extract_semver, satisfies_constraint};
 use nexenal::commands::init;
 use nexenal::commands::map::{build_map, build_map_with_options};
@@ -520,10 +520,11 @@ fn map_detects_stacks_collapses_dense_dirs_and_extracts_symbols() {
     let summary = build_map(root, &matcher, 4, 3, true).unwrap();
     assert!(summary.stacks.contains(&"rust".to_string()));
     assert!(summary.tree.contains("... (+5 files:"));
-    assert_eq!(
-        summary.symbols.get("src/lib.rs"),
-        Some(&vec!["alpha".to_string(), "Engine".to_string()])
-    );
+    let names: Vec<(&str, usize)> = summary.symbols["src/lib.rs"]
+        .iter()
+        .map(|s| (s.name.as_str(), s.start))
+        .collect();
+    assert_eq!(names, vec![("alpha", 1), ("Engine", 2)]);
 }
 
 #[test]
@@ -697,6 +698,21 @@ fn dag_affected_selection_and_graph_renderers() {
     assert!(mermaid.contains("flowchart LR") && mermaid.contains("purge --> build_web"));
 }
 
+fn diff_options(root: &std::path::Path) -> DiffOptions {
+    DiffOptions {
+        dir: root.to_string_lossy().into_owned(),
+        paths: Vec::new(),
+        staged: false,
+        base: None,
+        stat_only: false,
+        symbols: false,
+        max_lines: Some(120),
+        budget: None,
+        ignore: Vec::new(),
+        mode: OutputMode::Ai,
+    }
+}
+
 #[test]
 fn git_diff_filters_ignored_files_and_since_runs_only_affected() {
     let tmp = TempDir::new().unwrap();
@@ -749,7 +765,7 @@ inputs = ["backend/**"]
     let cfg = Config::default();
     let matcher = FilterMatcher::new(&cfg.global.ignore, &[]);
     let diff_report =
-        build_diff_report(root, false, None, false, 120, true, &matcher).unwrap();
+        build_diff_report(&diff_options(root), &matcher).unwrap();
     assert!(!diff_report.clean);
     assert_eq!(diff_report.files_changed, 1);
     assert_eq!(diff_report.files_ignored, 1);

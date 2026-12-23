@@ -1,0 +1,37 @@
+running 5 tests
+test fine ... ok
+test returns_err ... FAILED
+test no_panic - should panic ... FAILED
+test plain ... FAILED
+test values ... FAILED
+
+failures:
+
+---- returns_err stdout ----
+Error: "boom"
+
+---- no_panic stdout ----
+note: test did not panic as expected at src\lib.rs:9:4
+---- plain stdout ----
+
+thread 'plain' (36960) panicked at src\lib.rs:4:49:
+index out of bounds: the len is 0 but the index is 0
+
+---- values stdout ----
+
+thread 'values' (27456) panicked at src\lib.rs:2:15:
+assertion `left == right` failed: somme
+  left: 2
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    no_panic
+    plain
+    returns_err
+    values
+
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

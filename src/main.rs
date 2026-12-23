@@ -5,18 +5,20 @@ use nexenal::commands::custom::CustomRunOptions;
 use nexenal::commands::diff::DiffOptions;
 use nexenal::commands::map::MapOptions;
 use nexenal::commands::{
-    all, audit, check, clean, custom, diff, doctor, init, map, replace, tree, trim,
+    all, audit, check, clean, custom, diff, doctor, exec, hook, init, map, replace, tree, trim,
 };
 use nexenal::config::{Config, fetch_online_default_config, load_config, save_config};
 use nexenal::git::{changed_files_since, staged_files};
 use nexenal::manifest::load_project_manifest;
 use nexenal::matcher::FilterMatcher;
-use nexenal::output::OutputMode;
+use nexenal::output::{OutputMode, emit};
 use nexenal::updater::{open_file, update_nexenal};
 use std::collections::BTreeSet;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+
+const STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_jobs() -> usize {
     std::thread::available_parallelism()
@@ -25,7 +27,16 @@ fn default_jobs() -> usize {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let outcome = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+        .map_err(|e| format!("Failed to start: {}", e))
+        .and_then(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err("Internal error".to_string()))
+        });
+    match outcome {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
@@ -43,7 +54,7 @@ fn run() -> Result<bool, String> {
         let first_arg = &args[1];
         let native_commands = [
             "check", "diff", "audit", "map", "doctor", "init", "tree", "all", "replace", "trim",
-            "run", "clean", "config", "update", "docs", "license", "help",
+            "run", "clean", "config", "update", "docs", "license", "help", "exec", "hook",
         ];
 
         if !native_commands.contains(&first_arg.as_str()) {
@@ -130,10 +141,13 @@ fn run() -> Result<bool, String> {
 
         Some(Commands::Diff {
             dir,
+            paths,
             staged,
             base,
             stat,
+            symbols,
             max_lines,
+            budget,
             ignore,
             ai,
             json,
@@ -143,10 +157,13 @@ fn run() -> Result<bool, String> {
             diff::execute(
                 DiffOptions {
                     dir,
+                    paths,
                     staged,
                     base,
                     stat_only: stat,
+                    symbols,
                     max_lines,
+                    budget,
                     ignore,
                     mode: OutputMode::from_flags(ai, json),
                 },
@@ -194,6 +211,8 @@ fn run() -> Result<bool, String> {
             max_depth,
             max_entries,
             symbols,
+            max_symbols,
+            budget,
             no_stats,
             output,
             ignore,
@@ -209,6 +228,8 @@ fn run() -> Result<bool, String> {
                     max_depth,
                     max_entries,
                     symbols,
+                    max_symbols,
+                    budget,
                     no_stats,
                     output,
                     clipboard,
@@ -234,11 +255,52 @@ fn run() -> Result<bool, String> {
             Ok(report.ok)
         }
 
+        Some(Commands::Exec {
+            parser,
+            max_lines,
+            max_errors,
+            json,
+            command,
+        }) => {
+            let loaded = load_project_manifest(Path::new("."), None)?;
+            let root = loaded.manifest_path.as_ref().map(|_| loaded.root_dir.as_path());
+            let code = exec::execute(
+                &exec::ExecOptions {
+                    command,
+                    parser,
+                    max_lines,
+                    max_errors,
+                    mode: OutputMode::from_flags(true, json),
+                },
+                root,
+            )?;
+            std::process::exit(code)
+        }
+
+        Some(Commands::Hook) => {
+            let input = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
+            if let Some(answer) = hook::respond(&input)? {
+                emit(&answer);
+            }
+            Ok(true)
+        }
+
+        Some(Commands::Init { hooks: true, .. }) => {
+            emit(hook::CLAUDE_SETTINGS);
+            Ok(true)
+        }
+
+        Some(Commands::Init { agents: true, .. }) => {
+            emit(init::AGENTS_SNIPPET);
+            Ok(true)
+        }
+
         Some(Commands::Init {
             dir,
             extends,
             force,
             quiet,
+            ..
         }) => init::execute(&dir, force, extends, quiet).map_err(|e| e.to_string()),
 
         Some(Commands::Tree {

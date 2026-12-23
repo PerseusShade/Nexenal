@@ -312,6 +312,61 @@ pub fn collect_files_with_gitignore(
     files
 }
 
+const INPUT_SKIPPED_DIRS: [&str; 5] = [".git", ".nexenal", "node_modules", "target", "__pycache__"];
+
+pub fn expand_inputs(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, String> {
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let set = build_glob_set(patterns)?;
+    let mut matched = BTreeSet::new();
+    let mut named_segments = HashSet::new();
+    for raw in patterns {
+        let clean = raw.trim().replace('\\', "/");
+        let clean = clean.trim_start_matches("./");
+        named_segments.extend(clean.split('/').map(String::from));
+        if !clean.is_empty() && !has_glob_meta(clean) {
+            let literal = root.join(clean);
+            if literal.is_file() {
+                matched.insert(literal);
+            }
+        }
+    }
+
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .standard_filters(false)
+        .hidden(false)
+        .follow_links(false)
+        .ignore(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            let name = entry.file_name().to_string_lossy();
+            entry.depth() == 0
+                || !is_dir
+                || !INPUT_SKIPPED_DIRS.contains(&name.as_ref())
+                || named_segments.contains(name.as_ref())
+        });
+
+    for entry in builder.build().flatten() {
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.into_path();
+        let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
+        if set.is_match(&rel) {
+            matched.insert(path);
+        }
+    }
+
+    Ok(matched.into_iter().collect())
+}
+
 pub fn expand_globs(
     root: &Path,
     includes: &[String],

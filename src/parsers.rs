@@ -3,6 +3,8 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+const MAX_FAILURE_LINES: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParserKind {
     Auto,
@@ -431,27 +433,162 @@ fn parse_vitest(text: &str) -> Vec<Diagnostic> {
     }
 }
 
+fn rustc_diagnostic(
+    lines: &[&str],
+    start: usize,
+    code: Option<String>,
+    title: String,
+) -> Diagnostic {
+    static LOC_RE: OnceLock<Regex> = OnceLock::new();
+    static LABEL_RE: OnceLock<Regex> = OnceLock::new();
+    let loc_re =
+        LOC_RE.get_or_init(|| Regex::new(r"^\s*-->\s+(.+?):(\d+):(\d+)\s*$").unwrap());
+    let label_re = LABEL_RE
+        .get_or_init(|| Regex::new(r"^\s*\|.*?[\^-]\s+([A-Za-z`'&].*?)\s*$").unwrap());
+
+    let mut location: Option<(String, Option<usize>, Option<usize>)> = None;
+    let mut details: Vec<String> = Vec::new();
+    for line in lines.iter().skip(start + 1) {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with("error") || text.starts_with("warning") {
+            break;
+        }
+        let detail = if let Some(loc) = loc_re.captures(line) {
+            location.get_or_insert_with(|| {
+                (
+                    loc[1].replace('\\', "/"),
+                    loc[2].parse().ok(),
+                    loc[3].parse().ok(),
+                )
+            });
+            continue;
+        } else if let Some(label) = label_re.captures(line) {
+            label[1].to_string()
+        } else if text.starts_with("help: ") {
+            text.to_string()
+        } else if let Some(note) = text.strip_prefix("= ") {
+            if note.starts_with("note: `#[") || note.contains("rust-lang.github.io") {
+                continue;
+            }
+            note.to_string()
+        } else {
+            continue;
+        };
+        if details.len() < MAX_FAILURE_LINES && !details.contains(&detail) {
+            details.push(detail);
+        }
+    }
+
+    let (file, line, column) = match location {
+        Some((file, line, column)) => (Some(file), line, column),
+        None => (None, None, None),
+    };
+    Diagnostic {
+        file,
+        line,
+        column,
+        code,
+        message: if details.is_empty() {
+            title
+        } else {
+            format!("{} ({})", title, details.join("; "))
+        },
+    }
+}
+
+pub fn cargo_warnings(raw_output: &str) -> Vec<Diagnostic> {
+    let clean = strip_ansi(raw_output);
+    let lines: Vec<&str> = clean.lines().collect();
+    let found = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let title = line.strip_prefix("warning: ")?;
+            let is_summary = title.contains(" generated ") && title.contains(" warning");
+            (!is_summary).then(|| {
+                rustc_diagnostic(&lines, index, Some("warning".to_string()), title.to_string())
+            })
+        })
+        .collect();
+    dedupe_diagnostics(found)
+}
+
+pub fn success_diagnostics(kind: ParserKind, raw_output: &str) -> Vec<Diagnostic> {
+    match kind {
+        ParserKind::Cargo => cargo_warnings(raw_output),
+        ParserKind::Eslint | ParserKind::Auto => {
+            dedupe_diagnostics(parse_eslint(&preprocess_output(raw_output)))
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn success_summary(kind: ParserKind, raw_output: &str) -> Option<String> {
+    static CARGO_RE: OnceLock<Regex> = OnceLock::new();
+    let clean = preprocess_output(raw_output);
+    match kind {
+        ParserKind::Cargo => {
+            let re = CARGO_RE.get_or_init(|| {
+                Regex::new(
+                    r"^test result: \w+\. (\d+) passed; \d+ failed; (\d+) ignored; \d+ measured; (\d+) filtered out",
+                )
+                .unwrap()
+            });
+            let mut totals = [0usize; 3];
+            let mut found = false;
+            for caps in clean.lines().filter_map(|l| re.captures(l.trim())) {
+                found = true;
+                for (index, total) in totals.iter_mut().enumerate() {
+                    *total += caps[index + 1].parse().unwrap_or(0);
+                }
+            }
+            let [passed, ignored, filtered] = totals;
+            found.then(|| {
+                format!(
+                    "{} passed, {} ignored, {} filtered out",
+                    passed, ignored, filtered
+                )
+            })
+        }
+        ParserKind::Go => {
+            let count = |test: &dyn Fn(&str) -> bool| clean.lines().filter(|l| test(l)).count();
+            let tested = count(&|l| l.starts_with("ok ") || l.starts_with("ok\t"));
+            let empty = count(&|l| l.contains("[no test files]") || l.contains("[no tests to run]"));
+            (tested + empty > 0)
+                .then(|| format!("{} package(s) ok, {} without tests run", tested, empty))
+        }
+        ParserKind::Vitest | ParserKind::Auto => {
+            let kept: Vec<&str> = clean
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("Test Files ") || l.starts_with("Tests ") || l.starts_with("Tests:"))
+                .collect();
+            (!kept.is_empty()).then(|| kept.join(", "))
+        }
+        _ => None,
+    }
+}
+
 fn parse_cargo(text: &str) -> Vec<Diagnostic> {
     static ERR_RE: OnceLock<Regex> = OnceLock::new();
-    static LOC_RE: OnceLock<Regex> = OnceLock::new();
     static TEST_FAIL_RE: OnceLock<Regex> = OnceLock::new();
     static PANIC_LOC_RE: OnceLock<Regex> = OnceLock::new();
 
     let err_re = ERR_RE.get_or_init(|| {
         Regex::new(r"^error(?:\[([A-Z]\d+)\])?:\s+(.+)$").unwrap()
     });
-    let loc_re = LOC_RE.get_or_init(|| {
-        Regex::new(r"^\s*-->\s+(.+?):(\d+):(\d+)\s*$").unwrap()
-    });
     let test_fail_re = TEST_FAIL_RE.get_or_init(|| {
-        Regex::new(r"^test\s+(\S+)\s+\.\.\.\s+FAILED$").unwrap()
+        Regex::new(r"^test\s+(.+?)(?:\s+-\s+should panic)?\s+\.\.\.\s+FAILED$").unwrap()
     });
     let panic_loc_re = PANIC_LOC_RE.get_or_init(|| {
-        Regex::new(r"^thread\s+'([^']+)'\s+panicked\s+at\s+(.+?):(\d+):(\d+):?$").unwrap()
+        Regex::new(r"^thread\s+'([^']+)'(?:\s+\(\d+\))?\s+panicked\s+at\s+(.+?):(\d+):(\d+):?$")
+            .unwrap()
     });
 
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
+    let mut panicked: HashSet<String> = HashSet::new();
+    let mut failed_tests: Vec<String> = Vec::new();
     let mut i = 0;
 
     while i < lines.len() {
@@ -467,61 +604,93 @@ fn parse_cargo(text: &str) -> Vec<Diagnostic> {
                 continue;
             }
             let code = caps.get(1).map(|m| m.as_str().to_string());
-            let mut file = None;
-            let mut line = None;
-            let mut column = None;
-
-            for next in lines.iter().skip(i + 1).take(3) {
-                if let Some(loc) = loc_re.captures(next) {
-                    file = Some(loc[1].replace('\\', "/"));
-                    line = loc[2].parse().ok();
-                    column = loc[3].parse().ok();
-                    break;
-                }
-            }
-
-            out.push(Diagnostic {
-                file,
-                line,
-                column,
-                code,
-                message: msg,
-            });
+            out.push(rustc_diagnostic(&lines, i, code, msg));
             i += 1;
             continue;
         }
 
         if let Some(caps) = panic_loc_re.captures(trimmed) {
-            let detail = lines
-                .get(i + 1)
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty() && !l.starts_with("note:"))
-                .unwrap_or("assertion failed");
+            let detail = cargo_failure_message(&lines, i + 1)
+                .unwrap_or_else(|| "panicked without a message".to_string());
+            panicked.insert(caps[1].to_string());
             out.push(Diagnostic {
                 file: Some(caps[2].replace('\\', "/")),
                 line: caps[3].parse().ok(),
                 column: caps[4].parse().ok(),
                 code: Some(format!("panic:{}", &caps[1])),
-                message: detail.to_string(),
+                message: detail,
             });
             i += 1;
             continue;
         }
 
         if let Some(caps) = test_fail_re.captures(trimmed) {
-            out.push(Diagnostic {
-                file: None,
-                line: None,
-                column: None,
-                code: Some("test-failed".to_string()),
-                message: format!("test {} FAILED", &caps[1]),
-            });
+            failed_tests.push(caps[1].to_string());
         }
 
         i += 1;
     }
 
+    for name in failed_tests {
+        if panicked.contains(&name) {
+            continue;
+        }
+        let header = format!("---- {} stdout ----", name);
+        let detail = lines
+            .iter()
+            .position(|l| l.trim() == header)
+            .and_then(|pos| cargo_failure_message(&lines, pos + 1));
+        out.push(Diagnostic {
+            file: None,
+            line: None,
+            column: None,
+            code: Some("test-failed".to_string()),
+            message: match detail {
+                Some(text) => format!("test {} FAILED: {}", name, text),
+                None => format!("test {} FAILED", name),
+            },
+        });
+    }
+
     out
+}
+
+fn cargo_failure_message(lines: &[&str], start: usize) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut hidden = 0usize;
+    for line in lines.iter().skip(start) {
+        let text = line.trim();
+        let ends_block = text.starts_with("note: run with")
+            || text.starts_with("stack backtrace:")
+            || text.starts_with("---- ")
+            || text == "failures:"
+            || (text.starts_with("thread '") && text.contains("panicked at"))
+            || (text.starts_with("test ")
+                && (text.ends_with("... ok") || text.ends_with("... FAILED")))
+            || text.starts_with("test result:");
+        if ends_block {
+            break;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if parts.len() < MAX_FAILURE_LINES {
+            parts.push(text);
+        } else {
+            hidden += 1;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut message = parts.join(" | ");
+    if hidden > 0 {
+        message.push_str(&format!(
+            " | ... (+{} lines; run this test alone to see them)",
+            hidden
+        ));
+    }
+    Some(message)
 }
 
 fn parse_go(text: &str) -> Vec<Diagnostic> {

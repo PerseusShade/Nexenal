@@ -1,11 +1,14 @@
+pub mod budget;
 pub mod cache;
 pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod dag;
 pub mod git;
+pub mod logs;
 pub mod manifest;
 pub mod matcher;
 pub mod output;
 pub mod parsers;
+pub mod symbols;
 pub mod updater;

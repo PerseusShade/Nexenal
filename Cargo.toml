@@ -1,6 +1,6 @@
 [package]
 name = "nexenal"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 description = "Fast polyglot task runner, content-addressed cache, static auditor, and AI-first developer CLI"
 license = "MIT"
@@ -23,6 +23,11 @@ self_update = { version = "0.41.0", features = ["archive-tar", "archive-zip", "c
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 toml = "0.8"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
 
 [dev-dependencies]
 tempfile = "3.15"

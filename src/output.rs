@@ -77,6 +77,28 @@ pub fn strip_ansi(input: &str) -> String {
     re.replace_all(input, "").into_owned()
 }
 
+pub fn emit(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    if !text.is_empty() && !text.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+pub fn shell_quote(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-./\\:~^@=+,".contains(c));
+    if plain {
+        text.to_string()
+    } else {
+        format!("\"{}\"", text)
+    }
+}
+
 pub fn format_duration(ms: u128) -> String {
     if ms < 1000 {
         format!("{}ms", ms)

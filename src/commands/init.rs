@@ -3,6 +3,15 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+pub const AGENTS_SNIPPET: &str = "\
+## Nexenal
+
+- Orient yourself on an unfamiliar repository with `nexenal map --ai --symbols` (use `--budget <tokens>` on large repos).
+- Validate once at the end with `nexenal check --ai`. It replaces separate test, lint and audit runs.
+- Run ad-hoc noisy commands (`cargo`, `go`, `tsc`, `eslint`, `vitest`, `pnpm`/`npm`) through `nexenal exec -- <cmd>` when not already hooked.
+- Review changes you did not make with `nexenal diff --ai` (or `--symbols` for an overview). Do not print your own edits again.
+";
+
 pub fn execute(
     dir: &str,
     force: bool,

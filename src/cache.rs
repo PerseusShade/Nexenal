@@ -1,5 +1,5 @@
 use crate::manifest::TaskDef;
-use crate::matcher::{FilterMatcher, expand_globs, expand_globs_with_gitignore};
+use crate::matcher::{FilterMatcher, expand_globs_with_gitignore, expand_inputs};
 use crate::output::normalize_rel_path;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CACHE_DIR: &str = ".nexenal";
 pub const CACHE_FILE: &str = "cache.json";
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
@@ -36,6 +36,17 @@ impl Default for TaskCache {
     }
 }
 
+pub fn ensure_cache_dir(root: &Path) -> Result<PathBuf, String> {
+    let dir = root.join(CACHE_DIR);
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create cache directory '{}': {}", dir.display(), e))?;
+    let gitignore_path = dir.join(".gitignore");
+    if !gitignore_path.exists() {
+        let _ = fs::write(&gitignore_path, "*\n");
+    }
+    Ok(dir)
+}
+
 impl TaskCache {
     pub fn cache_path(root: &Path) -> PathBuf {
         root.join(CACHE_DIR).join(CACHE_FILE)
@@ -53,14 +64,7 @@ impl TaskCache {
     }
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let dir = root.join(CACHE_DIR);
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("Failed to create cache directory '{}': {}", dir.display(), e))?;
-
-        let gitignore_path = dir.join(".gitignore");
-        if !gitignore_path.exists() {
-            let _ = fs::write(&gitignore_path, "*\n");
-        }
+        let dir = ensure_cache_dir(root)?;
 
         let target = dir.join(CACHE_FILE);
         let tmp = dir.join("cache.json.tmp");
@@ -122,13 +126,9 @@ pub fn compute_task_fingerprint(
     task_name: &str,
     task: &TaskDef,
     dep_hashes: &BTreeMap<String, String>,
-    matcher: &FilterMatcher,
+    settings: &str,
 ) -> Result<TaskFingerprint, String> {
-    let input_files = if task.inputs.is_empty() {
-        Vec::new()
-    } else {
-        expand_globs(root, &task.inputs, &[], matcher)?
-    };
+    let input_files = expand_inputs(root, &task.inputs)?;
 
     let mut hashed_files: Vec<(String, [u8; 32])> = input_files
         .par_iter()
@@ -145,7 +145,7 @@ pub fn compute_task_fingerprint(
     hashed_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"nexenal-cache-v1\0");
+    hasher.update(b"nexenal-cache-v2\0");
     hasher.update(task_name.as_bytes());
     hasher.update(b"\0cmd:");
     if let Some(ref cmd) = task.cmd {
@@ -163,6 +163,8 @@ pub fn compute_task_fingerprint(
     if let Some(ref parser) = task.parser {
         hasher.update(parser.as_bytes());
     }
+    hasher.update(b"\0settings:");
+    hasher.update(settings.as_bytes());
     hasher.update(b"\0env:");
     for (k, v) in &task.env {
         hasher.update(k.as_bytes());
@@ -185,7 +187,7 @@ pub fn compute_task_fingerprint(
         hasher.update(b"\0");
     }
 
-    let outputs_present = verify_outputs_exist(root, &task.outputs, matcher);
+    let outputs_present = verify_outputs_exist(root, &task.outputs);
 
     Ok(TaskFingerprint {
         hash: hasher.finalize().to_hex().to_string(),
@@ -194,7 +196,7 @@ pub fn compute_task_fingerprint(
     })
 }
 
-fn verify_outputs_exist(root: &Path, outputs: &[String], matcher: &FilterMatcher) -> bool {
+fn verify_outputs_exist(root: &Path, outputs: &[String]) -> bool {
     if outputs.is_empty() {
         return true;
     }
@@ -210,7 +212,7 @@ fn verify_outputs_exist(root: &Path, outputs: &[String], matcher: &FilterMatcher
             }
         } else {
             let empty_matcher = FilterMatcher::new(&[], &[]);
-            let found_unfiltered = expand_globs_with_gitignore(
+            let found = expand_globs_with_gitignore(
                 root,
                 &[trimmed.to_string()],
                 &[],
@@ -219,10 +221,7 @@ fn verify_outputs_exist(root: &Path, outputs: &[String], matcher: &FilterMatcher
             )
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-            let found_filtered = expand_globs(root, &[trimmed.to_string()], &[], matcher)
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            if !found_unfiltered && !found_filtered {
+            if !found {
                 return false;
             }
         }

@@ -34,12 +34,12 @@ description = "Verify Rust toolchain constraints"
 
 [tasks.clippy]
 cmd = "cargo clippy --all-targets -- -D warnings"
-inputs = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]
+inputs = ["Cargo.toml", "Cargo.lock", "assets/**", "src/**/*.rs", "tests/**"]
 depends_on = ["audit"]
 parser = "cargo"
 
 [tasks.test]
-cmd = "cargo test"
-inputs = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "assets/**"]
+cmd = "cargo test --target-dir target/check"
+inputs = ["Cargo.toml", "Cargo.lock", "assets/**", "src/**/*.rs", "tests/**"]
 depends_on = ["audit"]
 parser = "cargo"

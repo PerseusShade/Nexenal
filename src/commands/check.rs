@@ -1,4 +1,5 @@
 use crate::cache::{TaskCache, compute_task_fingerprint};
+use crate::commands::exec::combine;
 use crate::commands::{audit, doctor, replace, trim};
 use crate::config::Config;
 use crate::dag::{
@@ -6,12 +7,14 @@ use crate::dag::{
     select_affected_tasks,
 };
 use crate::git::changed_files_since;
+use crate::logs;
 use crate::manifest::{LoadedManifest, TaskDef};
 use crate::matcher::FilterMatcher;
-use crate::output::{Diagnostic, OutputMode, format_duration};
+use crate::output::{Diagnostic, OutputMode, emit, format_duration};
 use crate::parsers::{ParserKind, extract_diagnostics};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -33,9 +36,11 @@ pub struct TaskResult {
     pub duration_ms: u128,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CheckReport {
     pub ok: bool,
     pub duration_ms: u128,
@@ -119,8 +124,7 @@ pub fn execute(
             duration_ms: 0,
             tasks: Vec::new(),
         };
-        print_check_report(&report, opts.mode, opts.max_errors);
-        return Ok(report);
+        return Ok(finish_report(report, &opts));
     }
 
     let merged_cfg = loaded.merged_config(global_cfg);
@@ -138,21 +142,20 @@ pub fn execute(
                     status: TaskStatus::Skipped,
                     duration_ms: 0,
                     diagnostics: vec![Diagnostic::message_only("Skipped due to upstream failure")],
+                    log: None,
                 },
             );
         }
 
         let task_start = Instant::now();
-        let is_incremental_audit = since_changed.is_some()
-            && def
-                .builtin
-                .as_deref()
-                .map(|b| b.trim().eq_ignore_ascii_case("audit"))
-                .unwrap_or(false);
-        let cacheable = !opts.no_cache && !is_incremental_audit && def.is_cacheable();
-        let fingerprint = if !is_incremental_audit && def.is_cacheable() {
-            match compute_task_fingerprint(&loaded.root_dir, name, def, dep_hashes, &matcher) {
-                Ok(fp) => Some(fp),
+        let is_incremental_audit = since_changed.is_some() && is_builtin(def, "audit");
+        let tracked =
+            !is_incremental_audit && !is_builtin(def, "doctor") && def.is_cacheable();
+        let cacheable = !opts.no_cache && tracked;
+        let fingerprint = if tracked {
+            let settings = builtin_settings(loaded, &merged_cfg, def);
+            match compute_task_fingerprint(&loaded.root_dir, name, def, dep_hashes, &settings) {
+                Ok(fp) => (fp.input_count > 0 || def.inputs.is_empty()).then_some(fp),
                 Err(err) => {
                     return (
                         NodeOutcome::Failed,
@@ -162,6 +165,7 @@ pub fn execute(
                             status: TaskStatus::Fail,
                             duration_ms: task_start.elapsed().as_millis(),
                             diagnostics: vec![Diagnostic::message_only(err)],
+                            log: None,
                         },
                     );
                 }
@@ -184,17 +188,20 @@ pub fn execute(
                         status: TaskStatus::Cached,
                         duration_ms: task_start.elapsed().as_millis(),
                         diagnostics: Vec::new(),
+                        log: None,
                     },
                 );
             }
         }
 
+        let mut log = None;
         let (ok, diagnostics) = run_single_task(
             loaded,
             &merged_cfg,
             &matcher,
             def,
             since_changed.as_ref(),
+            &mut log,
         );
         let duration_ms = task_start.elapsed().as_millis();
 
@@ -213,6 +220,7 @@ pub fn execute(
                     status: TaskStatus::Pass,
                     duration_ms,
                     diagnostics,
+                    log,
                 },
             )
         } else {
@@ -229,6 +237,7 @@ pub fn execute(
                     status: TaskStatus::Fail,
                     duration_ms,
                     diagnostics,
+                    log,
                 },
             )
         }
@@ -260,8 +269,40 @@ pub fn execute(
         tasks: ordered_tasks,
     };
 
-    print_check_report(&report, opts.mode, opts.max_errors);
-    Ok(report)
+    Ok(finish_report(report, &opts))
+}
+
+fn finish_report(report: CheckReport, opts: &CheckOptions) -> CheckReport {
+    let text = render_check_report(&report, opts.mode, opts.max_errors);
+    emit(&text);
+    report
+}
+
+fn is_builtin(def: &TaskDef, name: &str) -> bool {
+    def.builtin
+        .as_deref()
+        .map(|b| b.trim().eq_ignore_ascii_case(name))
+        .unwrap_or(false)
+}
+
+fn builtin_settings(loaded: &LoadedManifest, cfg: &Config, def: &TaskDef) -> String {
+    if def.builtin.is_none() {
+        return String::new();
+    }
+    if !is_builtin(def, "audit") {
+        return serde_json::json!([&cfg.global.ignore, &cfg.replace]).to_string();
+    }
+    let audit = &loaded.manifest.audit;
+    let target_dir = match &def.cwd {
+        Some(sub) => loaded.root_dir.join(sub),
+        None => loaded.root_dir.clone(),
+    };
+    let required: Vec<bool> = audit
+        .require_files
+        .iter()
+        .map(|f| target_dir.join(f).exists())
+        .collect();
+    serde_json::json!([&cfg.global.ignore, audit, required]).to_string()
 }
 
 fn run_single_task(
@@ -270,6 +311,7 @@ fn run_single_task(
     matcher: &FilterMatcher,
     def: &TaskDef,
     since_changed: Option<&BTreeSet<String>>,
+    log: &mut Option<String>,
 ) -> (bool, Vec<Diagnostic>) {
     if let Some(ref builtin) = def.builtin {
         return run_builtin_task(
@@ -304,6 +346,9 @@ fn run_single_task(
             } else {
                 let parser = ParserKind::from_str_or_cmd(def.parser.as_deref(), Some(cmd_str));
                 let diags = extract_diagnostics(parser, &combined, exit_code);
+                if !combined.trim().is_empty() {
+                    *log = logs::save(Some(&loaded.root_dir), cmd_str, &combined).ok();
+                }
                 (false, diags)
             }
         }
@@ -433,8 +478,9 @@ fn run_shell_command(
 ) -> Result<(i32, String), String> {
     #[cfg(target_os = "windows")]
     let mut command = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
+        c.raw_arg(format!("/S /C \"{}\"", cmd));
         c
     };
 
@@ -454,27 +500,22 @@ fn run_shell_command(
         .output()
         .map_err(|e| format!("Failed to spawn '{}': {}", cmd, e))?;
     let exit_code = output.status.code().unwrap_or(-1);
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.stderr.is_empty() {
-        if !combined.ends_with('\n') && !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-    }
-    Ok((exit_code, combined))
+    Ok((exit_code, combine(&output)))
 }
 
-pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: usize) {
+pub fn render_check_report(report: &CheckReport, mode: OutputMode, max_errors: usize) -> String {
+    let mut out = String::new();
     match mode {
         OutputMode::Json => {
             if let Ok(json) = serde_json::to_string_pretty(report) {
-                println!("{}", json);
+                out.push_str(&json);
+                out.push('\n');
             }
         }
         OutputMode::Ai => {
             if report.tasks.is_empty() {
-                println!("OK [no tasks defined]");
-                return;
+                let _ = writeln!(out, "OK [no tasks defined]");
+                return out;
             }
             if report.ok {
                 let names: Vec<String> = report
@@ -482,10 +523,13 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
                     .iter()
                     .map(|t| match t.status {
                         TaskStatus::Cached => format!("{}(cached)", t.name),
+                        TaskStatus::Fail => format!("{}(failed, allowed)", t.name),
+                        TaskStatus::Skipped => format!("{}(skipped)", t.name),
                         _ => t.name.clone(),
                     })
                     .collect();
-                println!(
+                let _ = writeln!(
+                    out,
                     "OK [{}] ({})",
                     names.join(", "),
                     format_duration(report.duration_ms)
@@ -497,7 +541,8 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
                     .filter(|t| t.status == TaskStatus::Fail)
                     .collect();
                 let failed_names: Vec<&str> = failed.iter().map(|t| t.name.as_str()).collect();
-                println!(
+                let _ = writeln!(
+                    out,
                     "FAIL [{}] ({}/{} failed, {})",
                     failed_names.join(", "),
                     failed.len(),
@@ -507,18 +552,22 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
                 let mut budget = max_errors;
                 let mut omitted = 0usize;
                 for task in failed {
-                    println!("[{}]", task.name);
+                    let _ = writeln!(out, "[{}]", task.name);
                     for d in &task.diagnostics {
                         if budget > 0 {
-                            println!("  {}", d.format_compact());
+                            let _ = writeln!(out, "  {}", d.format_compact());
                             budget -= 1;
                         } else {
                             omitted += 1;
                         }
                     }
+                    if let Some(ref log) = task.log {
+                        let _ = writeln!(out, "  full output: {}", log);
+                    }
                 }
                 if omitted > 0 {
-                    println!(
+                    let _ = writeln!(
+                    out,
                         "... (+{} more errors omitted; re-run with --max-errors {})",
                         omitted,
                         max_errors + omitted
@@ -528,10 +577,11 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
         }
         OutputMode::Human => {
             if report.tasks.is_empty() {
-                println!("No tasks defined in nexenal.toml. Run 'nexenal init' to create one.");
-                return;
+                let _ = writeln!(out, "No tasks defined in nexenal.toml. Run 'nexenal init' to create one.");
+                return out;
             }
-            println!(
+            let _ = writeln!(
+                    out,
                 "Nexenal [Check] {} task(s) ({}):",
                 report.tasks.len(),
                 format_duration(report.duration_ms)
@@ -543,7 +593,8 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
                     TaskStatus::Fail => "FAIL  ",
                     TaskStatus::Skipped => "SKIP  ",
                 };
-                println!(
+                let _ = writeln!(
+                    out,
                     "  [{}] {:<20} ({})",
                     badge,
                     t.name,
@@ -557,22 +608,26 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
                 .filter(|t| t.status == TaskStatus::Fail && !t.diagnostics.is_empty())
                 .collect();
             if !failed.is_empty() {
-                println!("\nDiagnostics:");
+                let _ = writeln!(out, "\nDiagnostics:");
                 let mut budget = max_errors;
                 let mut omitted = 0usize;
                 for task in failed {
-                    println!("  [{}]", task.name);
+                    let _ = writeln!(out, "  [{}]", task.name);
                     for d in &task.diagnostics {
                         if budget > 0 {
-                            println!("    {}", d.format_compact());
+                            let _ = writeln!(out, "    {}", d.format_compact());
                             budget -= 1;
                         } else {
                             omitted += 1;
                         }
                     }
+                    if let Some(ref log) = task.log {
+                        let _ = writeln!(out, "    full output: {}", log);
+                    }
                 }
                 if omitted > 0 {
-                    println!(
+                    let _ = writeln!(
+                    out,
                         "  ... (+{} more errors omitted; re-run with --max-errors {})",
                         omitted,
                         max_errors + omitted
@@ -581,4 +636,5 @@ pub fn print_check_report(report: &CheckReport, mode: OutputMode, max_errors: us
             }
         }
     }
+    out
 }

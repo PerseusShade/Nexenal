@@ -43,14 +43,20 @@ pub enum Commands {
     Diff {
         #[arg(short, long, default_value = ".", help = "Target git repository directory")]
         dir: String,
+        #[arg(value_name = "PATH", help = "Show only these files or directories (an exact file path bypasses ignore rules)")]
+        paths: Vec<String>,
         #[arg(long, help = "Show staged changes only (git diff --cached)")]
         staged: bool,
         #[arg(long, value_name = "REF", help = "Diff working tree against a git ref (e.g. main, HEAD~1)")]
         base: Option<String>,
         #[arg(long, help = "Show per-file summary stats only, without patch hunks")]
         stat: bool,
-        #[arg(long, help = "Maximum number of patch lines to emit")]
+        #[arg(long, conflicts_with = "stat", help = "List added, modified and removed symbols instead of the patch")]
+        symbols: bool,
+        #[arg(long, help = "Maximum number of patch lines to emit, shared fairly between files (default 400)")]
         max_lines: Option<usize>,
+        #[arg(long, value_name = "TOKENS", conflicts_with = "max_lines", help = "Approximate output size in tokens (estimated as 4 characters per token)")]
+        budget: Option<usize>,
         #[arg(short, long, help = "Additional ignore glob patterns")]
         ignore: Vec<String>,
         #[arg(long, alias = "compact", help = "Emit token-minimal AI-friendly diff output")]
@@ -85,8 +91,12 @@ pub enum Commands {
         max_depth: usize,
         #[arg(long, default_value_t = 15, help = "Collapse directories exceeding this number of files or subdirectories")]
         max_entries: usize,
-        #[arg(long, help = "Include top-level exported symbols per source file")]
+        #[arg(long, help = "Include public symbols and their lines per source file")]
         symbols: bool,
+        #[arg(long, default_value_t = 12, help = "Maximum symbols listed per file (0 = no limit)")]
+        max_symbols: usize,
+        #[arg(long, value_name = "TOKENS", help = "Approximate output size in tokens (estimated as 4 characters per token)")]
+        budget: Option<usize>,
         #[arg(long, help = "Skip reading file contents for line statistics (tree only)")]
         no_stats: bool,
         #[arg(short, long, help = "Write output to a file instead of stdout")]
@@ -100,6 +110,23 @@ pub enum Commands {
         #[arg(long, help = "Emit machine-readable JSON output")]
         json: bool,
     },
+
+    #[command(about = "Run any command and show only what matters: one line on success, filtered errors and a full log on failure")]
+    Exec {
+        #[arg(long, help = "Force a parser: cargo, go, tsc, eslint, vitest, vite, auto or generic")]
+        parser: Option<String>,
+        #[arg(long, default_value_t = 60, help = "Maximum output lines for commands without a dedicated parser")]
+        max_lines: usize,
+        #[arg(long, default_value_t = 20, help = "Maximum number of diagnostic lines displayed")]
+        max_errors: usize,
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND", help = "Command and arguments, after --")]
+        command: Vec<String>,
+    },
+
+    #[command(about = "Answer a Claude Code PreToolUse hook read from stdin (see init --hooks)")]
+    Hook,
 
     #[command(about = "Verify local toolchain versions against [toolchain] semver constraints")]
     Doctor {
@@ -117,6 +144,10 @@ pub enum Commands {
     Init {
         #[arg(short, long, default_value = ".", help = "Target directory")]
         dir: String,
+        #[arg(long, conflicts_with_all = &["extends", "force"], help = "Print a short text to paste into AGENTS.md, without writing any file")]
+        agents: bool,
+        #[arg(long, conflicts_with_all = &["agents", "extends", "force"], help = "Print the Claude Code settings that route noisy commands through Nexenal, without writing any file")]
+        hooks: bool,
         #[arg(long, help = "Inherit rules and tasks from a shared preset manifest")]
         extends: Option<String>,
         #[arg(short, long, help = "Overwrite an existing nexenal.toml")]
@@ -219,7 +250,7 @@ pub enum Commands {
         no_cache: bool,
     },
 
-    #[command(about = "Clean generated files (tree, all, cache, or *)")]
+    #[command(about = "Clean generated files (tree, all, cache, logs, or *)")]
     Clean {
         target: String,
         #[arg(short, long, default_value = ".")]

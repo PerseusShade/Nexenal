@@ -1,14 +1,24 @@
+use crate::budget::estimate_tokens;
 use crate::matcher::{FilterMatcher, WalkEntry, collect_entries};
-use crate::output::{OutputMode, normalize_rel_path};
+use crate::output::{OutputMode, emit, normalize_rel_path};
+use crate::symbols::{Lang, extract, format_range};
 use crate::updater::copy_to_clipboard;
 use rayon::prelude::*;
-use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+
+pub const DEFAULT_MAX_SYMBOLS: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MapSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    pub start: usize,
+    pub end: usize,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MapSummary {
@@ -19,7 +29,31 @@ pub struct MapSummary {
     pub estimated_tokens: usize,
     pub tree: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub symbols: BTreeMap<String, Vec<String>>,
+    pub symbols: BTreeMap<String, Vec<MapSymbol>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hidden_symbols: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub syntax_errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct View {
+    max_depth: usize,
+    max_entries: usize,
+    max_symbols: usize,
+}
+
+struct ProjectScan {
+    project: String,
+    stacks: Vec<String>,
+    entries: Vec<WalkEntry>,
+    files: usize,
+    total_lines: usize,
+    symbols: BTreeMap<String, Vec<MapSymbol>>,
+    members: BTreeMap<String, Vec<bool>>,
+    syntax_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +62,8 @@ pub struct MapOptions {
     pub max_depth: usize,
     pub max_entries: usize,
     pub symbols: bool,
+    pub max_symbols: usize,
+    pub budget: Option<usize>,
     pub no_stats: bool,
     pub output: Option<String>,
     pub clipboard: bool,
@@ -38,19 +74,27 @@ pub struct MapOptions {
 pub fn execute(opts: MapOptions, base_ignores: &[String]) -> io::Result<()> {
     let root = Path::new(&opts.dir);
     let matcher = FilterMatcher::new(base_ignores, &opts.ignore);
-    let summary = build_map_with_options(
-        root,
-        &matcher,
-        opts.max_depth,
-        opts.max_entries,
-        opts.symbols,
-        !opts.no_stats,
-    )?;
-
-    let rendered = match opts.mode {
-        OutputMode::Json => serde_json::to_string_pretty(&summary).unwrap_or_default(),
-        OutputMode::Ai | OutputMode::Human => render_text_map(&summary, opts.mode == OutputMode::Ai),
+    let scan = scan_project(root, &matcher, opts.symbols, !opts.no_stats);
+    let view = View {
+        max_depth: opts.max_depth,
+        max_entries: opts.max_entries,
+        max_symbols: if opts.max_symbols == 0 {
+            usize::MAX
+        } else {
+            opts.max_symbols
+        },
     };
+    let render = |summary: &MapSummary| match opts.mode {
+        OutputMode::Json => serde_json::to_string_pretty(summary).unwrap_or_default(),
+        OutputMode::Ai | OutputMode::Human => {
+            render_text_map(summary, opts.mode == OutputMode::Ai)
+        }
+    };
+    let summary = match opts.budget {
+        Some(tokens) => fit_budget(&scan, view, tokens, &render),
+        None => summarize(&scan, view),
+    };
+    let rendered = render(&summary);
 
     if opts.clipboard {
         if let Err(e) = copy_to_clipboard(&rendered) {
@@ -70,10 +114,7 @@ pub fn execute(opts: MapOptions, base_ignores: &[String]) -> io::Result<()> {
             );
         }
     } else {
-        print!("{}", rendered);
-        if !rendered.ends_with('\n') {
-            println!();
-        }
+        emit(&rendered);
     }
 
     Ok(())
@@ -97,6 +138,67 @@ pub fn build_map_with_options(
     include_symbols: bool,
     compute_stats: bool,
 ) -> io::Result<MapSummary> {
+    let scan = scan_project(root, matcher, include_symbols, compute_stats);
+    Ok(summarize(
+        &scan,
+        View {
+            max_depth,
+            max_entries,
+            max_symbols: DEFAULT_MAX_SYMBOLS,
+        },
+    ))
+}
+
+#[derive(Default)]
+struct FileScan {
+    lines: usize,
+    symbols: Vec<MapSymbol>,
+    members: Vec<bool>,
+    syntax_errors: bool,
+}
+
+fn scan_file(path: &Path, include_symbols: bool, compute_stats: bool) -> FileScan {
+    let mut scan = FileScan::default();
+    let too_large = fs::metadata(path)
+        .map(|meta| meta.len() > 2 * 1024 * 1024)
+        .unwrap_or(false);
+    if too_large {
+        return scan;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return scan;
+    };
+    if compute_stats {
+        scan.lines = count_text_lines(&bytes);
+    }
+    let lang = Lang::from_path(path).filter(|l| *l != Lang::Markdown);
+    if let Some(lang) = lang
+        && include_symbols
+        && let Ok(source) = std::str::from_utf8(&bytes)
+    {
+        let found = extract(lang, source);
+        scan.syntax_errors = found.syntax_errors;
+        for symbol in found.symbols {
+            if symbol.public && !matches!(symbol.kind, "impl" | "field" | "var") {
+                scan.members.push(symbol.parent.is_some());
+                scan.symbols.push(MapSymbol {
+                    name: symbol.name,
+                    kind: symbol.kind,
+                    start: symbol.start,
+                    end: symbol.end,
+                });
+            }
+        }
+    }
+    scan
+}
+
+fn scan_project(
+    root: &Path,
+    matcher: &FilterMatcher,
+    include_symbols: bool,
+    compute_stats: bool,
+) -> ProjectScan {
     let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let project = abs
         .file_name()
@@ -105,103 +207,125 @@ pub fn build_map_with_options(
 
     let entries = collect_entries(root, matcher, true, None);
     let file_entries: Vec<&WalkEntry> = entries.iter().filter(|e| !e.is_dir).collect();
-    let files_paths: Vec<PathBuf> = file_entries.iter().map(|e| e.path.clone()).collect();
-    let stacks = detect_stacks(root, &files_paths);
-
-    struct FileScan {
-        lines: usize,
-        symbols: Option<(String, Vec<String>)>,
-    }
-
-    let (total_lines, symbols) = if compute_stats || include_symbols {
-        let per_file: Vec<FileScan> = file_entries
+    let paths: Vec<PathBuf> = file_entries.iter().map(|e| e.path.clone()).collect();
+    let mut scan = ProjectScan {
+        project,
+        stacks: detect_stacks(root, &paths),
+        files: paths.len(),
+        total_lines: 0,
+        symbols: BTreeMap::new(),
+        members: BTreeMap::new(),
+        syntax_errors: Vec::new(),
+        entries: Vec::new(),
+    };
+    if compute_stats || include_symbols {
+        let per_file: Vec<FileScan> = paths
             .par_iter()
-            .map(|entry| {
-                if let Ok(meta) = fs::metadata(&entry.path)
-                    && meta.len() > 2 * 1024 * 1024
-                {
-                    return FileScan {
-                        lines: 0,
-                        symbols: None,
-                    };
-                }
-
-                if include_symbols {
-                    let Ok(content) = fs::read_to_string(&entry.path) else {
-                        return FileScan {
-                            lines: 0,
-                            symbols: None,
-                        };
-                    };
-                    let lines = if compute_stats {
-                        content.lines().count()
-                    } else {
-                        0
-                    };
-                    let ext = entry
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let extracted = extract_symbols(&ext, &content);
-                    let sym_pair = if extracted.is_empty() {
-                        None
-                    } else {
-                        Some((entry.rel_path.clone(), extracted))
-                    };
-                    FileScan {
-                        lines,
-                        symbols: sym_pair,
-                    }
-                } else {
-                    let Ok(bytes) = fs::read(&entry.path) else {
-                        return FileScan {
-                            lines: 0,
-                            symbols: None,
-                        };
-                    };
-                    FileScan {
-                        lines: count_text_lines(&bytes),
-                        symbols: None,
-                    }
-                }
-            })
+            .map(|path| scan_file(path, include_symbols, compute_stats))
             .collect();
-
-        let mut total = 0usize;
-        let mut sym_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for scan in per_file {
-            total += scan.lines;
-            if let Some((rel, syms)) = scan.symbols {
-                sym_map.insert(rel, syms);
+        for (entry, file) in file_entries.iter().zip(per_file) {
+            scan.total_lines += file.lines;
+            if file.syntax_errors {
+                scan.syntax_errors.push(entry.rel_path.clone());
+            }
+            if !file.symbols.is_empty() {
+                scan.symbols.insert(entry.rel_path.clone(), file.symbols);
+                scan.members.insert(entry.rel_path.clone(), file.members);
             }
         }
-        (total, sym_map)
-    } else {
-        (0, BTreeMap::new())
-    };
+    }
+    scan.entries = entries;
+    scan
+}
 
-    let children = index_tree_children(&entries);
-    let mut tree = format!("{}/\n", project);
-    render_compact_tree("", "", 0, max_depth, max_entries, &children, &mut tree);
+fn summarize(scan: &ProjectScan, view: View) -> MapSummary {
+    let children = index_tree_children(&scan.entries);
+    let mut tree = format!("{}/\n", scan.project);
+    render_compact_tree(
+        "",
+        "",
+        0,
+        view.max_depth,
+        view.max_entries,
+        &children,
+        &mut tree,
+    );
 
-    let approx_chars = tree.len()
-        + symbols
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|s| s.len() + 2).sum::<usize>())
-            .sum::<usize>();
-    let estimated_tokens = (approx_chars / 4).max(1);
+    let mut symbols = BTreeMap::new();
+    let mut hidden_symbols = BTreeMap::new();
+    for (file, all) in &scan.symbols {
+        let members = &scan.members[file];
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|i| (members[*i], *i));
+        order.truncate(view.max_symbols);
+        order.sort_unstable();
+        if order.len() < all.len() {
+            hidden_symbols.insert(file.clone(), all.len() - order.len());
+        }
+        symbols.insert(
+            file.clone(),
+            order.into_iter().map(|i| all[i].clone()).collect(),
+        );
+    }
 
-    Ok(MapSummary {
-        project,
-        stacks,
-        files: file_entries.len(),
-        total_lines,
-        estimated_tokens,
+    let mut summary = MapSummary {
+        project: scan.project.clone(),
+        stacks: scan.stacks.clone(),
+        files: scan.files,
+        total_lines: scan.total_lines,
+        estimated_tokens: 0,
         tree,
         symbols,
-    })
+        hidden_symbols,
+        syntax_errors: scan.syntax_errors.clone(),
+        budget_note: None,
+    };
+    summary.estimated_tokens = estimate_tokens(&render_text_map(&summary, true));
+    summary
+}
+
+fn fit_budget(
+    scan: &ProjectScan,
+    full: View,
+    tokens: usize,
+    render: &dyn Fn(&MapSummary) -> String,
+) -> MapSummary {
+    let summary = summarize(scan, full);
+    let needed = estimate_tokens(&render(&summary));
+    if needed <= tokens {
+        return summary;
+    }
+    let mut views = Vec::new();
+    let mut view = full;
+    for max_symbols in [8, 5, 3, 1, 0] {
+        view.max_symbols = full.max_symbols.min(max_symbols);
+        views.push(view);
+    }
+    for max_entries in [8, 4, 2] {
+        view.max_entries = full.max_entries.min(max_entries);
+        views.push(view);
+    }
+    for max_depth in [3, 2, 1] {
+        view.max_depth = full.max_depth.min(max_depth);
+        views.push(view);
+    }
+
+    let mut smallest = summary;
+    for view in views {
+        smallest = summarize(scan, view);
+        smallest.budget_note = Some(format!(
+            "reduced to fit --budget {}; the full map needs --budget {}",
+            tokens, needed
+        ));
+        if estimate_tokens(&render(&smallest)) <= tokens {
+            return smallest;
+        }
+    }
+    smallest.budget_note = Some(format!(
+        "--budget {} is too small, this is the smallest map; the full map needs --budget {}",
+        tokens, needed
+    ));
+    smallest
 }
 
 fn count_text_lines(bytes: &[u8]) -> usize {
@@ -268,14 +392,51 @@ fn render_text_map(summary: &MapSummary, compact_ai: bool) -> String {
     }
     out.push_str(&summary.tree);
 
-    if !summary.symbols.is_empty() {
+    let hidden: usize = summary.hidden_symbols.values().sum();
+    if summary.symbols.values().any(|list| !list.is_empty()) {
         out.push_str("\nSYMBOLS:\n");
-        for (file, syms) in &summary.symbols {
-            out.push_str(&format!("  {}: {}\n", file, syms.join(", ")));
+        for (file, symbols) in &summary.symbols {
+            let mut names: Vec<String> = symbols
+                .iter()
+                .map(|s| format!("{}:{}", s.name, format_range(s.start, s.end)))
+                .collect();
+            if let Some(count) = summary.hidden_symbols.get(file) {
+                names.push(format!("(+{})", count));
+            }
+            out.push_str(&format!("  {}: {}\n", file, names.join(", ")));
         }
+    }
+    if hidden > 0 && summary.budget_note.is_none() {
+        out.push_str(&format!(
+            "... (+{} symbols hidden; show all with --max-symbols 0)\n",
+            hidden
+        ));
+    }
+    if !summary.syntax_errors.is_empty() {
+        out.push_str(&format!(
+            "! syntax errors, symbols may be incomplete: {}\n",
+            summary.syntax_errors.join(", ")
+        ));
+    }
+    if let Some(ref note) = summary.budget_note {
+        if hidden > 0 {
+            out.push_str(&format!("... (+{} symbols hidden)\n", hidden));
+        }
+        out.push_str(&format!("... ({})\n", note));
     }
 
     out
+}
+
+fn count_files(rel: &str, children: &BTreeMap<String, (Vec<String>, Vec<String>)>) -> usize {
+    let Some((dirs, files)) = children.get(rel) else {
+        return 0;
+    };
+    let nested: usize = dirs
+        .iter()
+        .map(|dir| count_files(&format!("{}/{}", rel, dir), children))
+        .sum();
+    files.len() + nested
 }
 
 fn render_compact_tree(
@@ -311,16 +472,28 @@ fn render_compact_tree(
         row_idx += 1;
         let is_last = row_idx == total_rows;
         let connector = if is_last { "└── " } else { "├── " };
-        out.push_str(&format!("{}{}{}/\n", prefix, connector, name));
-        let next_prefix = if is_last {
-            format!("{}    ", prefix)
-        } else {
-            format!("{}│   ", prefix)
-        };
         let next_rel = if parent_rel.is_empty() {
             name.clone()
         } else {
             format!("{}/{}", parent_rel, name)
+        };
+        let below = if depth + 1 >= max_depth {
+            count_files(&next_rel, children)
+        } else {
+            0
+        };
+        if below > 0 {
+            out.push_str(&format!(
+                "{}{}{}/ (+{} files below --max-depth)\n",
+                prefix, connector, name, below
+            ));
+        } else {
+            out.push_str(&format!("{}{}{}/\n", prefix, connector, name));
+        }
+        let next_prefix = if is_last {
+            format!("{}    ", prefix)
+        } else {
+            format!("{}│   ", prefix)
         };
         render_compact_tree(
             &next_rel,
@@ -419,41 +592,4 @@ pub fn detect_stacks(root: &Path, files: &[std::path::PathBuf]) -> Vec<String> {
         }
     }
     stacks.into_iter().collect()
-}
-
-fn extract_symbols(ext: &str, content: &str) -> Vec<String> {
-    static RS_RE: OnceLock<Regex> = OnceLock::new();
-    static GO_RE: OnceLock<Regex> = OnceLock::new();
-    static TS_RE: OnceLock<Regex> = OnceLock::new();
-    static PY_RE: OnceLock<Regex> = OnceLock::new();
-
-    let re = match ext {
-        "rs" => RS_RE.get_or_init(|| {
-            Regex::new(r"^\s*pub(?:\(crate\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-        }),
-        "go" => GO_RE.get_or_init(|| {
-            Regex::new(r"^func\s+(?:\([^)]+\)\s+)?([A-Z][A-Za-z0-9_]*)\s*\(").unwrap()
-        }),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" => TS_RE.get_or_init(|| {
-            Regex::new(r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-        }),
-        "py" => PY_RE.get_or_init(|| {
-            Regex::new(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z][A-Za-z0-9_]*)").unwrap()
-        }),
-        _ => return Vec::new(),
-    };
-
-    let mut out = Vec::new();
-    for line in content.lines() {
-        if let Some(caps) = re.captures(line) {
-            let sym = caps[1].to_string();
-            if !out.contains(&sym) {
-                out.push(sym);
-            }
-            if out.len() >= 12 {
-                break;
-            }
-        }
-    }
-    out
 }

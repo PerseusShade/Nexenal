@@ -5,6 +5,8 @@ pub mod clean;
 pub mod custom;
 pub mod diff;
 pub mod doctor;
+pub mod exec;
+pub mod hook;
 pub mod init;
 pub mod map;
 pub mod replace;
