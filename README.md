@@ -1,8 +1,66 @@
-# Nexenal v2
+# Nexenal
 
-A fast, zero-bloat Rust CLI that combines a **parallel DAG task runner**, a **BLAKE3 content-addressed cache**, a **lexer-aware static compliance auditor**, a **declarative toolchain validator**, and **AI-first token-minimal reporting** in a single cross-platform binary.
+[![Release](https://img.shields.io/github/v/release/PerseusShade/Nexenal)](https://github.com/PerseusShade/Nexenal/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE.md)
+![Rust](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust)
 
-Built for polyglot repositories (Rust, Go, TypeScript/React, Python, static web) and agentic workflows - fewer exploration turns, less log noise, and deterministic checks.
+**One Rust binary to check, review and explore a repository, with output short enough to read.**
+
+Build tools print hundreds of lines when only three matter. Nexenal runs your tasks in parallel, skips those whose inputs have not changed, and shows one line on success or only the errors on failure. This helps people, and AI coding agents that pay for every line they read.
+
+It works with Rust, Go, TypeScript/React, Python and static web projects, on Windows, Linux and macOS.
+
+---
+
+## At a Glance
+
+What changed in two files since `v2.1.0`, by function instead of by line:
+
+```text
+$ nexenal diff --ai --symbols --base v2.1.0 src/cache.rs src/git.rs
+DIFF [2 file(s), +134 -100]
+  M src/cache.rs (+23 -24)
+    + ensure_cache_dir:39-48
+    ~ CACHE_SCHEMA_VERSION:13
+    ~ TaskCache::save:66-81
+    ~ compute_task_fingerprint:124-197
+    ...
+```
+
+The task graph of this repository:
+
+```text
+$ nexenal check --graph
+DAG (5 task(s), 3 stage(s)):
+  Stage 0:
+    - doctor [builtin:doctor]
+    - purge [builtin:purge]
+  Stage 1:
+    - audit [builtin:audit] <- [purge]
+  Stage 2:
+    - clippy [cached] <- [audit]
+    - test [cached] <- [audit]
+```
+
+---
+
+## Installation
+
+**Prebuilt binary:** download the archive for your system from the [latest release](https://github.com/PerseusShade/Nexenal/releases/latest) (Windows x64, Linux x64, macOS Apple Silicon), extract it and put `nexenal` in your `PATH`.
+
+**From source**, with Rust 1.85 or later:
+
+```bash
+cargo install --git https://github.com/PerseusShade/Nexenal
+```
+
+On Debian or Ubuntu, building needs the clipboard libraries first:
+
+```bash
+sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+```
+
+Later, `nexenal update` installs the newest release.
 
 ---
 
@@ -24,7 +82,7 @@ Built for polyglot repositories (Rust, Go, TypeScript/React, Python, static web)
 - **Composable Presets (`extends`)** - Share a single compliance preset across 10+ repositories (`extends = "../Shared/nexenal.preset.toml"`) with recursive deep merge and cycle detection.
 - **Compact Architecture Map (`nexenal map`)** - Prints stack detection, collapsed directory tree for dense folders, and optional public `--symbols` with their line numbers (via `tree-sitter`) directly to stdout for instant cold-start orientation.
 - **Declarative Toolchain Checker (`nexenal doctor`)** - Validates `[toolchain]` SemVer constraints (`>=`, `^`, `~`, compound ranges) in parallel on Windows, Linux, and macOS.
-- **Full v1 Arsenal Included** - `init`, `tree`, `all`, `replace` (literal & `--regex`), `trim` (trailing spaces + LF normalization), `run` / shorthand workflows (`nexenal purge`), `clean`, `config`, `update`.
+- **Everyday Utilities** - `init`, `tree`, `all`, `replace` (literal & `--regex`), `trim` (trailing spaces + LF normalization), `run` / shorthand workflows (`nexenal purge`), `clean`, `config`, `update`.
 
 ---
 
@@ -189,6 +247,7 @@ The hook never grants a permission. A rewritten command goes through your usual 
 | `nexenal clean <target>` | Remove generated artifacts (`tree`, `all`, `cache`, `logs`, or `*`) |
 | `nexenal config <action>` | Manage global `config.json` (`view`, `edit`, `ignore`, `unignore`, `reset`, `update`) |
 | `nexenal update` | Self-update from GitHub Releases |
+| `nexenal docs` / `nexenal license` | Open the `README.md` or `LICENSE.md` placed next to the executable |
 
 ---
 
@@ -199,6 +258,7 @@ src/
 ├── lib.rs            # Library surface for integration tests
 ├── main.rs           # CLI entrypoint with proper process exit codes
 ├── cli.rs            # Clap command definitions
+├── config.rs         # Global config.json (ignore lists, rulesets, workflows)
 ├── manifest.rs       # nexenal.toml discovery, recursive extends merger, cycle detection
 ├── dag.rs            # Topological planner, --since affected selector, graph renderers, parallel scheduler
 ├── git.rs            # Git invocation, changed-file discovery and blob reading
@@ -209,6 +269,7 @@ src/
 ├── parsers.rs        # ANSI stripping and tsc / eslint / vitest / vite / cargo / go diagnostic extractors
 ├── matcher.rs        # WalkDir + GlobSet ignore engine and deterministic glob expansion
 ├── output.rs         # Human, AI-compact, and JSON renderers
+├── updater.rs        # Self-update, clipboard, and opening the docs and license
 └── commands/
     ├── check.rs      # Cached DAG task execution engine
     ├── diff.rs       # Ignore-aware, token-minimal git diff reporter
